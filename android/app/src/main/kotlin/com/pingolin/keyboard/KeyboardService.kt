@@ -383,6 +383,7 @@ class KeyboardService : InputMethodService() {
             autocorrect = compose && settings.autocorrect && FieldPolicy.mayAutocorrect(info.inputType),
             autoSpace = compose && settings.autoSpace && FieldPolicy.mayAutoSpace(info.inputType),
             doubleSpace = compose && settings.doubleSpace && FieldPolicy.mayAutoSpace(info.inputType),
+            domainEndings = Addresses.endings(active.map { it.tag }),
             personal = personal,
             learn = personal && settings.learnWords && FieldPolicy.mayLearnWords(info.inputType),
             attaching = if (locale().language == "fr") ".," else ".,!?:;",
@@ -587,8 +588,9 @@ class KeyboardService : InputMethodService() {
         autofill?.hide()
         if (capsPending) updateAutoCaps()
         val state = shift.state
+        val automatic = shift.isAutomatic
         shift.onTyped()
-        logic.onGlide(points, state)
+        logic.onGlide(points, state, automatic)
         capsAfterEdit()
     }
 

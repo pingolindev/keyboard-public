@@ -3,6 +3,8 @@
 
 package com.pingolin.keyboard
 
+import java.util.Locale
+
 /** What a field allows, decided when it gains focus. */
 data class InputPolicy(
     /** Type words as composing text, with suggestions and predictions. */
@@ -23,6 +25,8 @@ data class InputPolicy(
     val autoSpace: Boolean = false,
     /** Two spaces after a word make a period and a space. */
     val doubleSpace: Boolean = false,
+    /** Domain endings that join the word before them across an automatic ". " ([Addresses.endings]). */
+    val domainEndings: Set<String> = emptySet(),
 ) {
     companion object {
         val PLAIN = InputPolicy(compose = false, autocorrect = false, personal = false, learn = false)
@@ -35,7 +39,8 @@ data class InputPolicy(
  * says so; Delete right after an autocorrection puts back what was typed.
  * After a word, the strip shows the words that may come next. Moving the
  * cursor to the end of a word, or deleting the space after one, makes it the
- * word being typed again, so a suggestion can replace it.
+ * word being typed again, so a suggestion can replace it. E-mail and web
+ * addresses typed in ordinary text stay whole ([Addresses]).
  *
  * Positions are UTF-16 offsets, as Android reports them. The field reports
  * the cursor some time after each edit, and a slow app much later, when
@@ -93,6 +98,17 @@ class InputLogic(
     /** The period that two spaces just made: Delete gives the spaces back. */
     private var periodFromSpaces = false
 
+    /** Where the automatic space after a word and its period is, or [UNKNOWN]. */
+    private var periodSpace = UNKNOWN
+
+    /**
+     * The word being typed starts right after that space, and [autoCapital]:
+     * its first letter is a capital because of it. An "@" or a domain ending
+     * after it shows that the two words are one address.
+     */
+    private var afterPeriod = false
+    private var autoCapital = false
+
     private var cursor = UNKNOWN
     private var composeStart = UNKNOWN
 
@@ -137,7 +153,12 @@ class InputLogic(
     private var depth = 0
     private val pending = ArrayDeque<IntArray>()
 
-    private data class Undo(val typed: String, val committed: String, val separator: String)
+    /**
+     * What Delete right after an edit puts back. [kept]: the typed word is
+     * remembered as wanted (an autocorrection was undone), not for an address
+     * that was joined up.
+     */
+    private data class Undo(val typed: String, val committed: String, val separator: String, val kept: Boolean = true)
 
     val isComposing: Boolean get() = composing.isNotEmpty()
 
@@ -184,7 +205,7 @@ class InputLogic(
      * others go to the strip. What was being typed is committed first, and a
      * space goes before the new word after another word. [shift]: the case.
      */
-    fun onGlide(points: List<GlidePoint>, shift: ShiftState) = type {
+    fun onGlide(points: List<GlidePoint>, shift: ShiftState, autoShifted: Boolean = false) = type {
         if (!policy.compose || points.size < 2) return@type
         // The glide is looked up here and now, after what the engine still has to answer.
         work.finish()
@@ -194,6 +215,7 @@ class InputLogic(
             field.commitText(" ")
             advance(1)
         }
+        val follows = followsPeriod()
         resetSpaces()
         // What may follow the word before is not shown: the glide's words are.
         asked = null
@@ -211,6 +233,8 @@ class InputLogic(
             i += n
         }
         glided = true
+        afterPeriod = follows
+        autoCapital = autoShifted && shift == ShiftState.ONCE
         field.setComposingText(word)
         afterCompose()
         val result = WordSuggestions(word, typedIsWord = true, autocorrect = null, candidates = words.drop(1))
@@ -358,9 +382,10 @@ class InputLogic(
             return@type
         }
         if (autoSpaced && field.textBeforeCursor(1) == " ") {
-            // The space is there already.
+            // The space is there already. The user meant it: what follows is no part of an address before it.
             autoSpaced = false
             spaceAt = now
+            periodSpace = UNKNOWN
             showPredictions()
             return@type
         }
@@ -437,7 +462,7 @@ class InputLogic(
                 field.commitText(restored)
                 field.endBatchEdit()
                 advance(restored.length - committed.length)
-                keep(lastCorrection.typed)
+                if (lastCorrection.kept) keep(lastCorrection.typed)
                 return
             }
         }
@@ -667,10 +692,13 @@ class InputLogic(
     }
 
     private fun startWord(autoShifted: Boolean) {
+        val follows = followsPeriod()
         resetSpaces()
         composeStart = cursor
         context = contextOf(field.textBeforeCursor(CONTEXT) ?: "")
         sentenceStart = autoShifted || context.sentenceStart
+        afterPeriod = follows
+        autoCapital = autoShifted
     }
 
     /** Makes the word just before the cursor the word being typed again. */
@@ -708,9 +736,10 @@ class InputLogic(
         val attaches = text.length == 1 && policy.attaching.contains(text)
         // Punctuation that ends a word or follows punctuation that did gets a space after it.
         val endsWord = attaches && weakSpace && field.textBeforeCursor(1) == " "
+        val last = field.textBeforeCursor(if (endsWord) 2 else 1)?.firstOrNull()
         val spaced = text.length == 1 && text in AUTO_SPACE_AFTER && policy.autoSpace && (
-            endsWord || field.textBeforeCursor(1)?.lastOrNull()?.let { isWordChar(it) || it in AUTO_SPACE_AFTER } == true
-            )
+            endsWord || last?.let { isWordChar(it) || it in AUTO_SPACE_AFTER } == true
+            ) && !Addresses.continues(token() + text, text)
         val space = if (spaced && needsSpaceAfter()) " " else ""
         if (endsWord) {
             field.beginBatchEdit()
@@ -726,6 +755,7 @@ class InputLogic(
         if (space.isNotEmpty()) {
             weakSpace = true
             autoSpaced = true
+            if (text == "." && last?.let(::isWordChar) == true && cursor != UNKNOWN) periodSpace = cursor - 1
             showPredictions()
         } else {
             show(Strip.EMPTY)
@@ -737,27 +767,82 @@ class InputLogic(
         work.finish()
         val typed = composing.toString()
         val result = suggestions
-        val corrected = result?.autocorrect
-            ?.takeIf { autocorrect && policy.autocorrect && !resumed && !glided && it != typed }
-        val word = corrected ?: typed
         val start = composeStart
         val wordContext = context
+        val mark = separator.filterNot(Char::isWhitespace)
+        // The word after an automatic ". " can show that the two are one
+        // address: an "@" right after it ("mike. jones@"), or a domain ending
+        // ("example. com"). The space goes, and the capital it brought.
+        val joins = afterPeriod && start != UNKNOWN && cursor != UNKNOWN &&
+            (mark == "@" || typed.lowercase(Locale.ROOT) in policy.domainEndings) &&
+            field.textBeforeCursor(typed.length + 1) == " $typed"
+        val token = token(joined = joins) + mark
+        // Inside an address nothing is corrected or learned.
+        val address = joins || Addresses.isAddress(token)
+        val corrected = result?.autocorrect
+            ?.takeIf { autocorrect && policy.autocorrect && !resumed && !glided && !address && it != typed }
+        val word = if (joins && autoCapital) lowerFirst(typed) else corrected ?: typed
         // A word the engine would correct is a typo, even where autocorrect
         // is off: only words, and words it has no correction for, are learned.
         // A word picked up again from the field was not typed now: not learned.
-        val learnable = !resumed &&
+        val learnable = !resumed && !address &&
             (corrected != null || result == null || result.typedIsWord || result.autocorrect == null)
-        // Punctuation right after a word gets a space after it.
-        val space = if (policy.autoSpace && separator.length == 1 && separator in AUTO_SPACE_AFTER && needsSpaceAfter()) " " else ""
-        field.commitText(word + separator + space)
+        // Punctuation right after a word gets a space after it, unless it is part of an address.
+        val space = if (
+            policy.autoSpace && separator.length == 1 && separator in AUTO_SPACE_AFTER &&
+            !Addresses.continues(token, separator) && needsSpaceAfter()
+        ) {
+            " "
+        } else {
+            ""
+        }
+        if (joins) {
+            field.beginBatchEdit()
+            field.finishComposingText()
+            field.deleteBeforeCursor(typed.length + 1)
+            field.commitText(word + separator + space)
+            field.endBatchEdit()
+        } else {
+            field.commitText(word + separator + space)
+        }
         clearWord()
-        if (start != UNKNOWN) moveTo(start + word.length + separator.length + space.length) else cursor = UNKNOWN
-        undo = corrected?.let { Undo(typed, it, separator + space) }
+        val from = if (joins) start - 1 else start
+        if (start != UNKNOWN) moveTo(from + word.length + separator.length + space.length) else cursor = UNKNOWN
+        undo = when {
+            // Delete puts the space back, and the capital.
+            joins && mark != "@" -> Undo(" $typed", word, separator + space, kept = false)
+            else -> corrected?.let { Undo(typed, it, separator + space) }
+        }
         if (learnable) learn(word, wordContext)
         weakSpace = separator == " " || space.isNotEmpty()
         autoSpaced = space.isNotEmpty()
+        periodSpace = if (separator == "." && space.isNotEmpty() && cursor != UNKNOWN) cursor - 1 else UNKNOWN
         if (separator == " " || space.isNotEmpty()) showPredictions() else show(Strip.EMPTY)
     }
+
+    /**
+     * The characters since the last space or line break before the cursor,
+     * the word being typed included: an address is one such run. With
+     * [joined], as if the automatic space right before the word were gone.
+     */
+    private fun token(joined: Boolean = false): String {
+        val before = field.textBeforeCursor(TOKEN) ?: return ""
+        val end = before.length - composing.length
+        val text = if (joined && end >= 1) before.removeRange(end - 1, end) else before
+        return text.takeLastWhile { !it.isWhitespace() }
+    }
+
+    /** Whether the word being typed starts right after an automatic ". ". */
+    private fun followsPeriod(): Boolean = periodSpace != UNKNOWN && cursor == periodSpace + 1
+
+    /**
+     * Whether the word being typed is part of an address, as far as the copy
+     * of the text tells without asking the field: the strip then offers no
+     * correction for a space to make.
+     */
+    private fun inAddress(word: String): Boolean =
+        (afterPeriod && word.lowercase(Locale.ROOT) in policy.domainEndings) ||
+            Addresses.isAddress(field.known(TOKEN)?.takeLastWhile { !it.isWhitespace() } ?: "")
 
     private fun pickPrediction(word: String) {
         val wordContext = predictionContext
@@ -804,7 +889,7 @@ class InputLogic(
         val first = !resumed
         val wordContext = WordContext(context.previous, sentenceStart)
         val personal = policy.personal
-        val corrects = policy.autocorrect && !resumed
+        val corrects = policy.autocorrect && !resumed && !inAddress(word)
         val question = Any()
         asked = question
         suggestions = null
@@ -862,6 +947,8 @@ class InputLogic(
         context = WordContext.NONE
         resumed = false
         glided = false
+        afterPeriod = false
+        autoCapital = false
     }
 
     private fun resetSpaces() {
@@ -870,6 +957,7 @@ class InputLogic(
         autoSpaced = false
         spaceAt = NEVER
         periodFromSpaces = false
+        periodSpace = UNKNOWN
     }
 
     private fun afterCompose() {
@@ -963,6 +1051,9 @@ class InputLogic(
         /** The longest word that can be typed again. */
         private const val MAX_WORD = 32
 
+        /** Characters read back for the address being typed. */
+        private const val TOKEN = 100
+
         /** Punctuation that gets a space after it, typed right after a word. */
         const val AUTO_SPACE_AFTER = ".,!?:;"
 
@@ -989,6 +1080,13 @@ class InputLogic(
         }
 
         private fun isNumber(text: String): Boolean = text.isNotEmpty() && text.all(Character::isDigit)
+
+        /** [word] with its first letter in lower case. */
+        private fun lowerFirst(word: String): String {
+            if (word.isEmpty()) return word
+            val first = word.codePointAt(0)
+            return String(Character.toChars(Character.toLowerCase(first))) + word.substring(Character.charCount(first))
+        }
 
         /** Apostrophes and hyphens continue a word ("don't", "e-mail"). */
         fun isConnector(text: String): Boolean = text == "'" || text == "’" || text == "-" || text == "‐"

@@ -1,0 +1,1 @@
+E-mail and web addresses in a message stay as typed: no space or capital after a period inside them, and "example. com" becomes "example.com".

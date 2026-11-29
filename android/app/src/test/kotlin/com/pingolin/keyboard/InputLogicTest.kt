@@ -1067,7 +1067,7 @@ class InputLogicTest {
         var shown = Strip.EMPTY
         val logic = InputLogic(editor, FakeSuggester(), { null }, work) { shown = it }.also { editor.logic = it }
         editor.opened()
-        logic.start(prose.copy(autoSpace = true), 0, 0)
+        logic.start(prose.copy(autoSpace = true, domainEndings = setOf("to", "we", "a")), 0, 0)
         val waiting = ArrayList<IntArray>()
         for (c in keys) {
             when (c) {
@@ -1129,7 +1129,7 @@ class InputLogicTest {
         val seed = System.getenv("KEYBOARD_SEED")?.toLong() ?: 7L
         val rounds = System.getenv("KEYBOARD_ROUNDS")?.toInt() ?: 400
         val random = java.util.Random(seed)
-        val alphabet = "tehoawyurdn   ,.<</~^≈×"
+        val alphabet = "tehoawyurdn   ,..<</~^≈×@"
         repeat(rounds) { round ->
             val keys = String(CharArray(8 + random.nextInt(40)) { alphabet[random.nextInt(alphabet.length)] })
             val inTime = { k: String ->
@@ -1617,6 +1617,147 @@ class InputLogicTest {
         type("inthe how ")
         assertEquals("in the how ", editor.toString())
         assertEquals(WordContext("the", false), engine.learned.last().second)
+    }
+
+    private val addresses = spaced.copy(domainEndings = Addresses.endings(listOf("en-US")))
+
+    /** A new, empty field: what was typed, the word being typed included, goes. */
+    private fun clearField() {
+        logic.finish()
+        editor.deliver()
+        editor.text.setLength(0)
+        editor.cursor = 0
+        editor.composeFrom = -1
+        editor.composeTo = -1
+    }
+
+    @Test
+    fun anEmailAddressStaysWhole() {
+        start(addresses)
+        type("mail bob@gmail.com ")
+        assertEquals("mail bob@gmail.com ", editor.toString())
+    }
+
+    @Test
+    fun nothingInAnAddressIsCorrectedOrLearned() {
+        start(addresses)
+        type("mail helo@teh.com ")
+        assertEquals("mail helo@teh.com ", editor.toString())
+        assertEquals(listOf("mail"), engine.learned.map { it.first })
+    }
+
+    @Test
+    fun theStripOffersNoCorrectionInsideAnAddress() {
+        start(addresses)
+        type("bob@teh")
+        assertTrue(strip.slots.none { it?.role == Slot.Role.AUTOCORRECT })
+    }
+
+    @Test
+    fun webAddressesStayWhole() {
+        start(addresses)
+        type("go to www.example.com ")
+        assertEquals("go to www.example.com ", editor.toString())
+        clearField()
+        start(addresses)
+        type("open https://example.org/a?b=c ")
+        assertEquals("open https://example.org/a?b=c ", editor.toString())
+    }
+
+    @Test
+    fun aDomainEndingJoinsTheWordBefore() {
+        start(addresses)
+        type("see example.")
+        // The capital came with the automatic space: it goes too.
+        logic.onText("C", 1f, 2f, autoShifted = true)
+        editor.deliver()
+        type("om/a.b ")
+        assertEquals("see example.com/a.b ", editor.toString())
+        assertTrue(engine.learned.none { it.first.equals("com", ignoreCase = true) })
+    }
+
+    @Test
+    fun deleteRightAfterTheJoinPutsTheSpaceBack() {
+        start(addresses)
+        type("see example.")
+        logic.onText("C", 1f, 2f, autoShifted = true)
+        editor.deliver()
+        type("om ")
+        assertEquals("see example.com ", editor.toString())
+        backspace()
+        assertEquals("see example. Com ", editor.toString())
+        assertTrue(engine.kept.isEmpty())
+    }
+
+    @Test
+    fun anAtSignJoinsTheWordBefore() {
+        start(addresses)
+        type("mail mike.")
+        logic.onText("J", 1f, 2f, autoShifted = true)
+        editor.deliver()
+        type("ones@gmail.com ")
+        assertEquals("mail mike.jones@gmail.com ", editor.toString())
+    }
+
+    @Test
+    fun aCapitalTheUserTypedStays() {
+        start(addresses)
+        type("see example.")
+        logic.onText("C", 1f, 2f, autoShifted = false)
+        editor.deliver()
+        type("om ")
+        assertEquals("see example.Com ", editor.toString())
+    }
+
+    @Test
+    fun aGlidedEndingJoinsToo() {
+        engine.glides = listOf("com")
+        start(addresses)
+        type("see example.")
+        logic.onGlide(path, ShiftState.ONCE, autoShifted = true)
+        editor.deliver()
+        type(" ")
+        assertEquals("see example.com ", editor.toString())
+    }
+
+    @Test
+    fun otherWordsAfterAPeriodAreNotJoined() {
+        start(addresses)
+        type("it is fine.then ")
+        assertEquals("it is fine. then ", editor.toString())
+        // An ending the language uses as a word: Portuguese "com".
+        clearField()
+        start(spaced.copy(domainEndings = Addresses.endings(listOf("pt-BR"))))
+        type("vou.com ele ")
+        assertEquals("vou. com ele ", editor.toString())
+        // A space the user typed: the next word is not part of the word before.
+        clearField()
+        start(addresses)
+        type("example. com ")
+        assertEquals("example. com ", editor.toString())
+    }
+
+    @Test
+    fun punctuationThatEndsAnAddressGetsItsSpace() {
+        start(addresses)
+        type("bob@gmail.com,ok")
+        assertEquals("bob@gmail.com, ok", editor.toString())
+        clearField()
+        start(addresses)
+        type("bob@gmail.com?ok")
+        assertEquals("bob@gmail.com? ok", editor.toString())
+        // A period may go on with the address ("example.com.au"): it gets none.
+        clearField()
+        start(addresses)
+        type("bob@gmail.com.au ")
+        assertEquals("bob@gmail.com.au ", editor.toString())
+    }
+
+    @Test
+    fun aMentionIsNoAddress() {
+        start(addresses)
+        type("thanks @john.ok")
+        assertEquals("thanks @john. ok", editor.toString())
     }
 
     @Test
