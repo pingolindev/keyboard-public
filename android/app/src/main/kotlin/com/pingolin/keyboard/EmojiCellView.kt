@@ -11,7 +11,6 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.RippleDrawable
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.TextView
@@ -39,7 +38,7 @@ class EmojiCellView(context: Context, theme: KeyboardTheme) : TextView(context) 
         text = shown
         contentDescription = describe(item, item.tones.indexOf(shown) + 1)
         setOnClickListener {
-            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            KeyFeedback.tap(this)
             onPick(shown)
         }
     }

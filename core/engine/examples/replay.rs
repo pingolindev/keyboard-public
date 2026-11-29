@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! cargo run --release --example replay -- <dictionary-dir> [--words N] [--sigma S]
-//!     [--seed X] [--kss] [--sentences <tatoeba.tsv>] [--glide] [--set param=value]...
+//!     [--seed X] [--kss] [--sentences <tatoeba.tsv>] [--spaces <tatoeba.tsv>] [--glide]
+//!     [--set param=value]...
 //! ```
 //!
 //! Every tenth word with frequency 1 to 90 is held out of the dictionary, to
@@ -17,6 +18,11 @@
 //! Reported: how often the committed word is the intended one, how often
 //! autocorrect breaks a word typed right or a new word, whether the intended
 //! word reaches the strip, keystroke savings, and decoder latency.
+//!
+//! `--sentences` types held-out sentences word by word, with the word before
+//! as context. `--spaces` types their neighboring words without the space
+//! between them, and with a letter of the bottom row hit in its place, and
+//! counts the held-out words that get cut in two.
 
 use std::time::Instant;
 
@@ -118,7 +124,7 @@ impl Tally {
     }
 }
 
-const USAGE: &str = "usage: replay <dictionary-dir> [--words N] [--sigma S] [--seed X] [--kss] [--sentences <tsv>] [--glide] [--set param=value]...";
+const USAGE: &str = "usage: replay <dictionary-dir> [--words N] [--sigma S] [--seed X] [--kss] [--sentences <tsv>] [--spaces <tsv>] [--glide] [--set param=value]...";
 
 fn set_param(p: &mut Params, name: &str, v: f32) {
     let slot = match name {
@@ -132,6 +138,10 @@ fn set_param(p: &mut Params, name: &str, v: f32) {
         "spatial_sigma" => &mut p.spatial_sigma,
         "completion_char" => &mut p.completion_char,
         "accent" => &mut p.accent,
+        "apostrophe" => &mut p.apostrophe,
+        "missed_space" => &mut p.missed_space,
+        "split_margin" => &mut p.split_margin,
+        "space_slip_max" => &mut p.space_slip_max,
         "max_cost" => &mut p.max_cost,
         "glide_pass" => &mut p.glide.pass_radius,
         "glide_end" => &mut p.glide.end_radius,
@@ -158,6 +168,7 @@ fn main() {
     let mut seed = 0x5EEDu64;
     let mut kss = false;
     let mut sentences: Option<String> = None;
+    let mut spaces: Option<String> = None;
     let mut glide = false;
     let mut params = Params::default();
     let mut rest = args[1..].iter();
@@ -169,6 +180,7 @@ fn main() {
             "--seed" => seed = value().parse().expect("--seed"),
             "--kss" => kss = true,
             "--sentences" => sentences = Some(value()),
+            "--spaces" => spaces = Some(value()),
             "--glide" => glide = true,
             "--set" => {
                 let v = value();
@@ -230,6 +242,11 @@ fn main() {
     let row_height = 1.3f32;
     let keys = layout_keys(row_height);
     suggester.set_keys(keys.iter().map(|k| k.1.clone()).collect());
+    if let Some(path) = spaces {
+        let held_out: Vec<&WordEntry> = names.iter().chain(&rare).collect();
+        space_replay(&list, &suggester, &params, &held_out, &path, count, seed);
+        return;
+    }
     let reference =
         pingolin_keyboard_engine::dictionary::Dictionary::from_bytes(&bytes).expect("load");
 
@@ -658,6 +675,219 @@ fn sentence_replay(
         pct(0.99),
         latencies[latencies.len() - 1],
         latencies.len()
+    );
+}
+
+/// The space bar of the letters layout, placed like `layout_keys` places the
+/// letters, as a key that types a space.
+fn space_bar(row_height: f32) -> Option<KeyCenter> {
+    let layout = builtin_layout("letters".into()).expect("built-in layout");
+    let widest = layout
+        .rows
+        .iter()
+        .map(|r| r.iter().map(|k| k.width).sum::<f32>())
+        .fold(0.0, f32::max);
+    for (row, keys) in layout.rows.iter().enumerate() {
+        let mut x = (widest - keys.iter().map(|k| k.width).sum::<f32>()) / 2.0;
+        for key in keys {
+            if key.action == KeyAction::Space {
+                return Some(KeyCenter {
+                    text: " ".into(),
+                    x: x + key.width / 2.0,
+                    y: row_height * (row as f32 + 0.5),
+                    width: key.width,
+                    height: row_height,
+                });
+            }
+            x += key.width;
+        }
+    }
+    None
+}
+
+/// Spaces left out. Neighboring words of held-out Tatoeba sentences are
+/// typed as one, on the key centers: once without the space, and once with
+/// the thumb aiming at the space bar and landing above it, on a letter (a
+/// spread of 0.3 key heights). Then the other side: `held_out` words, which
+/// `without` (the dictionary the caller built) lacks, typed on the key
+/// centers and a little off them, must not be cut in two.
+fn space_replay(
+    list: &WordList,
+    without: &Suggester,
+    params: &Params,
+    held_out: &[&WordEntry],
+    path: &str,
+    count: usize,
+    seed: u64,
+) {
+    let row_height = 1.3f32;
+    let keys = layout_keys(row_height);
+    let space = space_bar(row_height).expect("a space bar");
+    let all_keys = || {
+        keys.iter()
+            .map(|k| k.1.clone())
+            .chain(std::iter::once(space.clone()))
+            .collect::<Vec<_>>()
+    };
+    without.set_keys(all_keys());
+    let full = Suggester::with_params(
+        Dictionary::new(build(list).expect("build")).expect("load"),
+        params.clone(),
+    );
+    full.set_keys(all_keys());
+    let known: std::collections::HashSet<Vec<char>> =
+        list.words.iter().map(|w| key_of(&w.word)).collect();
+    let center = |c: char| keys.iter().find(|k| k.0 == c).map(|k| k.1.clone());
+    let tap = |c: char, x: f32, y: f32| Tap {
+        text: c.to_string(),
+        position: Some(Point { x, y }),
+    };
+    let exact = |word: &str| -> Option<Vec<Tap>> {
+        word.chars()
+            .filter(|c| c.is_alphabetic())
+            .map(|c| {
+                let k = center(c.to_lowercase().next()?)?;
+                Some(tap(c, k.x, k.y))
+            })
+            .collect()
+    };
+    let options = |previous: Option<String>, sentence_start: bool| SuggestOptions {
+        autocorrect: true,
+        block_offensive: true,
+        sentence_start,
+        previous_word: previous,
+        max_results: 5,
+        personal: true,
+    };
+    let mut rng = Rng(seed | 1);
+
+    let (mut whole, mut put_back, mut other) = (0usize, 0usize, 0usize);
+    let mut pairs = 0usize;
+    let (mut slips, mut slips_put_back, mut slips_other) = (0usize, 0usize, 0usize);
+    let text = std::fs::read_to_string(path).expect("sentences");
+    let bottom = keys.iter().map(|k| k.2).max().unwrap_or(0);
+    let mut seen = 0usize;
+    'sentences: for line in text.lines() {
+        let mut fields = line.split('\t');
+        let (Some(id), Some(_), Some(sentence)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if !id.parse::<u64>().is_ok_and(|id| id % 100 == 0) {
+            continue;
+        }
+        // Words with nothing but a space between them.
+        let mut previous: Option<&str> = None;
+        let mut start = true;
+        for part in sentence.split(' ') {
+            let word = part.trim_end_matches(['.', '!', '?', ',', ';', ':']);
+            let ends = word.len() != part.len();
+            let plain = !word.is_empty()
+                && word.chars().all(|c| c.is_alphabetic() || c == '\'')
+                && known.contains(&key_of(word));
+            if let (Some(first), true) = (previous, plain) {
+                seen += 1;
+                // Every third pair: neighbors share a word.
+                if seen.is_multiple_of(3)
+                    && let (Some(left), Some(right)) = (exact(first), exact(word))
+                {
+                    let wanted = format!("{first} {word}");
+                    let typed: Vec<Tap> = left.iter().chain(&right).cloned().collect();
+                    let out = full.suggest(typed, options(None, start));
+                    pairs += 1;
+                    if out.typed_is_word {
+                        whole += 1;
+                    } else if out.autocorrect.as_deref() == Some(wanted.as_str()) {
+                        put_back += 1;
+                    } else if out.autocorrect.is_some() {
+                        other += 1;
+                    }
+                    // The thumb aims at the middle line of the bar.
+                    let x = space.x + (rng.unit() as f32 - 0.5) * (space.width - 1.0);
+                    let y = space.y + (rng.gauss() * 0.3) as f32 * row_height;
+                    let row = (y / row_height).floor();
+                    if row == bottom as f32 {
+                        let mut typed = left;
+                        typed.push(tap(hit(&keys, x, y, row_height), x, y));
+                        typed.extend(right);
+                        let out = full.suggest(typed, options(None, start));
+                        slips += 1;
+                        if out.autocorrect.as_deref() == Some(wanted.as_str()) {
+                            slips_put_back += 1;
+                        } else if out.autocorrect.is_some() {
+                            slips_other += 1;
+                        }
+                    }
+                    if pairs >= count {
+                        break 'sentences;
+                    }
+                }
+                start = false;
+            }
+            previous = (plain && !ends).then_some(word);
+            if !plain || ends {
+                start = ends && matches!(part.chars().last(), Some('.' | '!' | '?'));
+            }
+        }
+    }
+
+    let (mut cut, mut cut_off_center, mut off_center) = (0usize, 0usize, 0usize);
+    for w in held_out {
+        let lower = w.word.to_lowercase();
+        let Some(taps) = exact(&lower) else {
+            continue;
+        };
+        let splits = |out: pingolin_keyboard_engine::Suggestions| {
+            out.autocorrect.is_some_and(|a| a.contains(' '))
+        };
+        cut += splits(without.suggest(taps.clone(), options(None, false))) as usize;
+        // Off the centers by a spread of 0.2 key sizes, where every tap
+        // still types its letter.
+        let moved: Vec<Tap> = taps
+            .iter()
+            .map(|t| {
+                let p = t.position.expect("a position");
+                let c = t.text.chars().next().expect("a letter");
+                let (x, y) = (
+                    p.x + (rng.gauss() * 0.2) as f32,
+                    p.y + (rng.gauss() * 0.2) as f32 * row_height,
+                );
+                (hit(&keys, x, y, row_height) == c).then(|| tap(c, x, y))
+            })
+            .collect::<Option<_>>()
+            .unwrap_or_default();
+        if !moved.is_empty() {
+            off_center += 1;
+            cut_off_center += splits(without.suggest(moved, options(None, false))) as usize;
+        }
+    }
+
+    let pct = |n: usize, of: usize| 100.0 * n as f64 / of.max(1) as f64;
+    println!("{params:?}");
+    println!("spaces: {pairs} pairs of words from held-out Tatoeba sentences, typed as one");
+    println!(
+        "  that is a word itself:            {:.1}% ({whole}/{pairs})",
+        pct(whole, pairs)
+    );
+    let rest = pairs - whole;
+    println!(
+        "  the space put back:               {:.1}% ({put_back}/{rest})",
+        pct(put_back, rest)
+    );
+    println!(
+        "  changed to something else:        {:.1}% ({other}/{rest})",
+        pct(other, rest)
+    );
+    println!(
+        "a letter hit in place of the bar:   {:.1}% put back ({slips_put_back}/{slips}), {:.1}% changed to something else",
+        pct(slips_put_back, slips),
+        pct(slips_other, slips)
+    );
+    println!(
+        "held-out words cut in two:          {:.2}% ({cut}/{}), off the key centers {:.2}% ({cut_off_center}/{off_center})",
+        pct(cut, held_out.len()),
+        held_out.len(),
+        pct(cut_off_center, off_center)
     );
 }
 

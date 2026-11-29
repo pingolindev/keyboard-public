@@ -23,6 +23,11 @@ pub fn is_connector(c: char) -> bool {
     )
 }
 
+/// An apostrophe, as typed or as typeset.
+pub fn is_apostrophe(c: char) -> bool {
+    matches!(c, '\'' | '\u{2019}' | '\u{02BC}')
+}
+
 /// Marks that only add an accent to a letter.
 fn is_accent_mark(c: char) -> bool {
     matches!(c,

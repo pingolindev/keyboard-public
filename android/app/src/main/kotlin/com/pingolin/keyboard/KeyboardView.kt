@@ -6,15 +6,19 @@ package com.pingolin.keyboard
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.drawable.Drawable
+import android.media.AudioManager
 import android.util.TypedValue
-import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import androidx.core.view.ViewCompat
 import com.pingolin.keyboard.engine.EditCommand
 import com.pingolin.keyboard.engine.Key
@@ -24,18 +28,19 @@ import com.pingolin.keyboard.engine.KeyboardLayout
 import com.pingolin.keyboard.engine.ModifierKey
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.min
 
 /**
  * Draws a layout from the engine and turns touches into key actions. Keys act
  * when the finger lifts, with the point where it lifted (null for TalkBack and
  * key repeat); Delete and the arrows act at once and repeat while held. Delete
  * held down deletes whole words, faster and faster. A long press on a key
- * with alternates (accented letters, other quotes) shows them in a row over
- * it: the finger slides to one and lifts to type it.
+ * with alternates (accented letters, other quotes, the top row's digits)
+ * shows them in a row over it: the finger slides to one and lifts to type it.
+ * A pressed letter shows in a box above the finger. A finger sliding along
+ * Space moves the cursor.
  * Ctrl, Alt and Select show whether they are on or locked. [onKeysPlaced]
- * gets the letter keys' centers and sizes whenever they move, for the touch
- * model.
+ * gets the centers and sizes of the keys that type text, and of Space,
+ * whenever they move, for the touch model.
  */
 @SuppressLint("ViewConstructor") // only KeyboardService creates it, in code
 class KeyboardView(
@@ -46,11 +51,23 @@ class KeyboardView(
     private val onSpaceLongPress: () -> Unit,
     /** A glide: the finger slid from a letter over the keys (glide typing). */
     private val onGlide: (List<GlidePoint>) -> Unit,
+    /** The path so far of a glide still under the finger, a few times a second. */
+    private val onGlideMove: (List<GlidePoint>) -> Unit,
+    /** A glide ended without a word (a second finger, a touch taken away). */
+    private val onGlideCancel: () -> Unit,
     /** Delete held down: the next word goes. */
     private val onDeleteWord: () -> Unit,
 ) : View(context) {
     private val density = resources.displayMetrics.density
     private var rowHeight = ROW_DP * density
+    private var heightScale = 1f
+
+    /** The height of what the window shows above the keys (the strip), for a low screen's row height. */
+    var above = 0
+        set(value) {
+            field = value
+            sizeRows()
+        }
     private val gap = 3f * density
     private val corner = 6f * density
 
@@ -62,6 +79,8 @@ class KeyboardView(
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val spacePaint = Paint(labelPaint)
     private val wordPaint = Paint(labelPaint)
+    private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.RIGHT }
+    private val popupPaint = Paint(labelPaint)
     private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -78,6 +97,7 @@ class KeyboardView(
     private var glideKeyWidth = 0f
     private var gliding = false
     private val glidePoints = ArrayList<GlidePoint>()
+    private var glideShownAt = 0L
 
     private var layout: KeyboardLayout? = null
     private var keys: List<Key> = emptyList()
@@ -95,7 +115,7 @@ class KeyboardView(
     private val touch = PointF()
     private val spaceHeld = Runnable {
         longPressed = true
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        KeyFeedback.longPress(this)
         onSpaceLongPress()
     }
 
@@ -105,10 +125,53 @@ class KeyboardView(
     private val offerRects = ArrayList<RectF>()
     private val offerPanel = RectF()
     private var offerIndex = 0
+
+    /** Where the finger was when the offers came up: it picks another only once it has moved. */
+    private var offerFrom = Float.NaN
     private val offerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val offerEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val offerPicked = Paint(Paint.ANTI_ALIAS_FLAG)
     private val offerHeld = Runnable { showOffers() }
+
+    /** A pressed letter shows above the finger. Off where the user says so, and in passwords. */
+    var popupEnabled = true
+        set(value) {
+            field = value
+            if (!value) hidePopup(linger = false)
+        }
+
+    /** The key whose letter shows above it, or -1. */
+    private var popupKey = -1
+    private val popupBox = RectF()
+    private val popupGone = Runnable {
+        popupKey = -1
+        refloat()
+    }
+
+    /**
+     * The pressed key's letter and a key's long-press offers, drawn over the
+     * whole keyboard window: above the top row they reach into the strip.
+     */
+    private val floating = object : Drawable() {
+        override fun draw(canvas: Canvas) {
+            if (offers.isEmpty() && popupKey < 0) return
+            val saved = canvas.save()
+            canvas.translate(left.toFloat(), top.toFloat())
+            drawFloating(canvas)
+            canvas.restoreToCount(saved)
+        }
+
+        override fun setAlpha(alpha: Int) = Unit
+
+        override fun setColorFilter(filter: ColorFilter?) = Unit
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    /** A finger on Space: where its slide counts from, and whether it moves the cursor. */
+    private var slideFrom = Float.NaN
+    private var sliding = false
     /** Delete held down deletes words; off where the field takes raw keys, as terminals do. */
     var holdDeletesWords = true
 
@@ -118,7 +181,7 @@ class KeyboardView(
         override fun run() {
             val action = repeating ?: return
             if (action == KeyAction.Backspace && holdDeletesWords) {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                KeyFeedback.tap(this@KeyboardView, AudioManager.FX_KEYPRESS_DELETE)
                 onDeleteWord()
                 postDelayed(this, KeyRepeat.wordInterval(repeated++))
             } else {
@@ -150,15 +213,31 @@ class KeyboardView(
         offerEdge.strokeWidth = density
         offerPicked.color = theme.accent
         offerPicked.alpha = 90
-        val scale = heightPercent.coerceIn(KeyboardSettings.MIN_HEIGHT, KeyboardSettings.MAX_HEIGHT) / 100f
-        rowHeight = ROW_DP * density * scale
-        // Labels grow and shrink with the keys, within limits.
-        val text = scale.coerceIn(0.85f, 1.15f)
-        iconSize = ICON_DP * density * text
+        heightScale = heightPercent.coerceIn(KeyboardSettings.MIN_HEIGHT, KeyboardSettings.MAX_HEIGHT) / 100f
         emojiIcon.setTint(theme.label)
-        for ((paint, sp) in listOf(labelPaint to 22f, spacePaint to 14f, wordPaint to 15f)) {
-            paint.color = theme.label
-            paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp * text, resources.displayMetrics)
+        for (paint in listOf(labelPaint, spacePaint, wordPaint, popupPaint)) paint.color = theme.label
+        hintPaint.color = theme.label
+        hintPaint.alpha = 150
+        sizeRows()
+    }
+
+    /**
+     * The rows' height: the user's, and lower on a phone held on its side,
+     * where the usual keys would leave the app a strip of the screen.
+     */
+    private fun sizeRows() {
+        val rows = layout?.rows?.size ?: DEFAULT_ROWS
+        val metrics = resources.displayMetrics
+        val usual = ROW_DP * density
+        val fitted = KeyGeometry.rowHeight(
+            usual, rows, metrics.widthPixels.toFloat(), metrics.heightPixels.toFloat(), above.toFloat(), MIN_ROW_DP * density,
+        )
+        rowHeight = fitted * heightScale
+        // Labels grow and shrink with the keys, within limits.
+        val text = (rowHeight / usual).coerceIn(0.85f, 1.15f)
+        iconSize = ICON_DP * density * text
+        for ((paint, sp) in listOf(labelPaint to 22f, spacePaint to 14f, wordPaint to 15f, hintPaint to 10f, popupPaint to 28f)) {
+            paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp * text, metrics)
         }
         requestLayout()
         placeKeys()
@@ -174,13 +253,23 @@ class KeyboardView(
     fun show(layout: KeyboardLayout, shift: ShiftState, locale: Locale = Locale.ROOT, spaceLabel: String = "") {
         removeCallbacks(repeat)
         removeCallbacks(spaceHeld)
+        removeCallbacks(offerHeld)
+        val rows = this.layout?.rows?.size
         this.layout = layout
         keys = layout.rows.flatten()
         this.shift = shift
         this.locale = locale
         this.spaceLabel = spaceLabel
+        // A glide over the keys that were: given up.
+        endGlide()
         pressed = -1
         pointerId = -1
+        sliding = false
+        slideFrom = Float.NaN
+        offers = emptyList()
+        hidePopup(linger = false)
+        // More or fewer rows: on a low screen their height follows.
+        if (rows != layout.rows.size) sizeRows()
         requestLayout()
         placeKeys()
         invalidate()
@@ -200,11 +289,13 @@ class KeyboardView(
         if (!on) endGlide()
     }
 
-    private fun endGlide() {
+    /** The glide is over; [typed] when its word is about to be typed. */
+    private fun endGlide(typed: Boolean = false) {
         glideFrom = null
         if (gliding) {
             gliding = false
             invalidate()
+            if (!typed) onGlideCancel()
         }
         glidePoints.clear()
     }
@@ -239,9 +330,18 @@ class KeyboardView(
         if (cells.isNotEmpty()) onKeysPlaced(letterKeys())
     }
 
+    /**
+     * The keys that type text, for the touch model, and the space bar as a
+     * key that types a space: a letter hit just above the bar between two
+     * words is read as the space that was meant.
+     */
     private fun letterKeys(): List<KeyCenter> = keys.zip(cells).mapNotNull { (key, cell) ->
-        val action = key.action as? KeyAction.Text ?: return@mapNotNull null
-        KeyCenter(action.text, cell.centerX, cell.centerY, cell.right - cell.left, cell.bottom - cell.top)
+        val text = when (val action = key.action) {
+            is KeyAction.Text -> action.text
+            KeyAction.Space -> " "
+            else -> return@mapNotNull null
+        }
+        KeyCenter(text, cell.centerX, cell.centerY, cell.right - cell.left, cell.bottom - cell.top)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -269,6 +369,10 @@ class KeyboardView(
                 val baseline = rect.centerY() - (labelPaint.descent() + labelPaint.ascent()) / 2f
                 canvas.drawText(label, rect.centerX(), baseline, labelPaint)
             }
+            if (key.hint.isNotEmpty()) {
+                // What a long press types, small in the corner.
+                canvas.drawText(key.hint, rect.right - 4 * density, rect.top + 3 * density - hintPaint.ascent(), hintPaint)
+            }
             if (key.action == KeyAction.Emoji) {
                 val left = (rect.centerX() - iconSize / 2).toInt()
                 val top = (rect.centerY() - iconSize / 2).toInt()
@@ -276,6 +380,16 @@ class KeyboardView(
                 emojiIcon.draw(canvas)
             }
         }
+        if (gliding && glidePoints.size > 1) {
+            trail.rewind()
+            trail.moveTo(glidePoints[0].x, glidePoints[0].y)
+            for (i in 1 until glidePoints.size) trail.lineTo(glidePoints[i].x, glidePoints[i].y)
+            canvas.drawPath(trail, trailPaint)
+        }
+    }
+
+    /** In this view's coordinates; above the top row y is negative. */
+    private fun drawFloating(canvas: Canvas) {
         if (offers.isNotEmpty()) {
             canvas.drawRoundRect(offerPanel, corner, corner, offerPaint)
             canvas.drawRoundRect(offerPanel, corner, corner, offerEdge)
@@ -286,13 +400,44 @@ class KeyboardView(
                 val baseline = r.centerY() - (labelPaint.descent() + labelPaint.ascent()) / 2f
                 canvas.drawText(offers[i], r.centerX(), baseline, labelPaint)
             }
+            return
         }
-        if (gliding && glidePoints.size > 1) {
-            trail.rewind()
-            trail.moveTo(glidePoints[0].x, glidePoints[0].y)
-            for (i in 1 until glidePoints.size) trail.lineTo(glidePoints[i].x, glidePoints[i].y)
-            canvas.drawPath(trail, trailPaint)
-        }
+        val key = keys.getOrNull(popupKey) ?: return
+        val cell = cells.getOrNull(popupKey) ?: return
+        val box = KeyGeometry.popup(cell, rowHeight, width.toFloat(), top.toFloat(), POPUP_MIN_DP * density)
+        popupBox.set(box.left + gap / 2, box.top + gap / 2, box.right - gap / 2, box.bottom - gap / 2)
+        canvas.drawRoundRect(popupBox, corner, corner, offerPaint)
+        canvas.drawRoundRect(popupBox, corner, corner, offerEdge)
+        val baseline = popupBox.centerY() - (popupPaint.descent() + popupPaint.ascent()) / 2f
+        canvas.drawText(labelFor(key), popupBox.centerX(), baseline, popupPaint)
+    }
+
+    /** What floats over the keys changed: the window around the keys draws it. */
+    private fun refloat() {
+        val host = parent as? View ?: return
+        floating.setBounds(0, 0, host.width, host.height)
+        floating.invalidateSelf()
+    }
+
+    private fun showPopup(index: Int) {
+        removeCallbacks(popupGone)
+        val wanted = if (popupEnabled && hasPopup(index)) index else -1
+        if (wanted == popupKey) return
+        popupKey = wanted
+        refloat()
+    }
+
+    /** With [linger], a quick tap's letter still shows for a moment. */
+    private fun hidePopup(linger: Boolean) {
+        removeCallbacks(popupGone)
+        if (popupKey < 0) return
+        if (linger) postDelayed(popupGone, POPUP_LINGER_MS) else popupGone.run()
+    }
+
+    /** Letters and signs on keys of a letter's size; not the large keys of the number pads. */
+    private fun hasPopup(index: Int): Boolean {
+        val key = keys.getOrNull(index) ?: return false
+        return key.action is KeyAction.Text && key.width <= POPUP_MAX_WIDTH && key.label.codePointCount(0, key.label.length) <= 2
     }
 
     @SuppressLint("ClickableViewAccessibility") // keys are virtual views, see KeyboardAccessibility
@@ -314,6 +459,7 @@ class KeyboardView(
                 touch.set(event.getX(index), event.getY(index))
                 val key = indexAt(touch.x, touch.y)
                 press(key)
+                slideFrom = if (keys.getOrNull(key)?.action == KeyAction.Space) touch.x else Float.NaN
                 if (glideEnabled && isLetterKey(key)) {
                     glideFrom = PointF(touch.x, touch.y)
                     glideKeyWidth = cells[key].right - cells[key].left
@@ -333,22 +479,30 @@ class KeyboardView(
                     addGlidePoint(touch.x, touch.y)
                     if (!gliding && Math.hypot((touch.x - from.x).toDouble(), (touch.y - from.y).toDouble()) > GLIDE_START * glideKeyWidth) {
                         gliding = true
+                        glideShownAt = event.eventTime
                         removeCallbacks(repeat)
                         removeCallbacks(spaceHeld)
                         removeCallbacks(offerHeld)
                         pressed = -1
+                        hidePopup(linger = false)
                     }
                     if (gliding) {
+                        if (event.eventTime - glideShownAt >= GLIDE_SHOW_MS) {
+                            glideShownAt = event.eventTime
+                            onGlideMove(glidePoints.toList())
+                        }
                         invalidate()
                         return true
                     }
                 }
+                if (index >= 0 && slide(touch.x)) return true
                 if (index >= 0 && pressed >= 0 && !repeats(keys[pressed].action)) {
                     val key = indexAt(touch.x, touch.y)
                     if (key != pressed) {
                         removeCallbacks(spaceHeld)
                         removeCallbacks(offerHeld)
                         pressed = key
+                        showPopup(key)
                         invalidate()
                     }
                 }
@@ -359,7 +513,7 @@ class KeyboardView(
                     if (gliding) {
                         addGlidePoint(touch.x, touch.y)
                         val points = glidePoints.toList()
-                        endGlide()
+                        endGlide(typed = true)
                         pointerId = -1
                         onGlide(points)
                     } else {
@@ -378,10 +532,56 @@ class KeyboardView(
     override fun dispatchHoverEvent(event: MotionEvent): Boolean =
         accessibility.dispatchHoverEvent(event) || super.dispatchHoverEvent(event)
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        (parent as? ViewGroup)?.overlay?.add(floating)
+    }
+
     override fun onDetachedFromWindow() {
         removeCallbacks(repeat)
         removeCallbacks(spaceHeld)
+        removeCallbacks(offerHeld)
+        removeCallbacks(popupGone)
+        offers = emptyList()
+        popupKey = -1
+        (parent as? ViewGroup)?.overlay?.remove(floating)
         super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        // Another panel takes the keys' place: nothing of theirs stays over it.
+        if (visibility != VISIBLE && (popupKey >= 0 || offers.isNotEmpty())) {
+            offers = emptyList()
+            hidePopup(linger = false)
+            refloat()
+        }
+    }
+
+    /**
+     * A finger that slides along Space moves the cursor, a character for
+     * every [SLIDE_STEP_DP], and types no space when it lifts. Not after the
+     * long press that changed the language.
+     */
+    private fun slide(x: Float): Boolean {
+        if (slideFrom.isNaN() || longPressed || keys.getOrNull(pressed)?.action != KeyAction.Space) return false
+        val step = SLIDE_STEP_DP * density
+        if (!sliding) {
+            val start = SLIDE_START_DP * density
+            if (abs(x - slideFrom) < start) return false
+            sliding = true
+            removeCallbacks(spaceHeld)
+            // The first step comes with the start.
+            slideFrom += (if (x > slideFrom) 1 else -1) * (start - step)
+        }
+        val steps = ((x - slideFrom) / step).toInt()
+        if (steps != 0) {
+            slideFrom += steps * step
+            val arrow = KeyAction.Edit(if (steps > 0) EditCommand.RIGHT else EditCommand.LEFT)
+            repeat(abs(steps)) { onKey(arrow, null) }
+            KeyFeedback.step(this)
+        }
+        return true
     }
 
     fun indexAt(x: Float, y: Float): Int = KeyGeometry.nearest(cells, x, y)
@@ -493,36 +693,32 @@ class KeyboardView(
         offerTexts = key.alternates
         offers = key.alternates.map { if (shift == ShiftState.OFF) it else upperCase(it, locale) }
         offerIndex = 0
+        offerFrom = touch.x
         placeOffers(cells[index])
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-        invalidate()
+        removeCallbacks(popupGone)
+        popupKey = -1
+        KeyFeedback.longPress(this)
+        refloat()
     }
 
-    /**
-     * One row of key-sized cells above the key, clipped to the view: the first
-     * right over the key, the others running toward the middle of the keyboard.
-     */
+    /** One row of key-sized cells above the key; above the top row it reaches into the strip. */
     private fun placeOffers(cell: KeyRect) {
-        val n = offers.size
-        val w = min(cell.right - cell.left, width / n.toFloat())
-        val towardLeft = cell.centerX > width / 2f
-        val first = cell.centerX - w / 2
-        val left = (if (towardLeft) first - (n - 1) * w else first).coerceIn(0f, (width - n * w).coerceAtLeast(0f))
-        val top = (cell.top - rowHeight).coerceAtLeast(0f)
+        val placed = KeyGeometry.offers(cell, offers.size, rowHeight, width.toFloat(), top.toFloat())
         offerRects.clear()
-        for (i in 0 until n) {
-            val l = if (towardLeft) left + (n - 1 - i) * w else left + i * w
-            offerRects += RectF(l, top, l + w, top + rowHeight)
-        }
-        offerPanel.set(left, top, left + n * w, top + rowHeight)
+        placed.mapTo(offerRects) { RectF(it.left, it.top, it.right, it.bottom) }
+        offerPanel.set(placed.minOf { it.left }, placed[0].top, placed.maxOf { it.right }, placed[0].bottom)
     }
 
-    /** The alternate nearest the finger, left to right. */
+    /** The alternate nearest the finger, once the finger has moved: a resting finger keeps the first. */
     private fun pickOffer(x: Float) {
+        if (!offerFrom.isNaN()) {
+            if (abs(x - offerFrom) < OFFER_SLOP_DP * density) return
+            offerFrom = Float.NaN
+        }
         val nearest = offerRects.indices.minByOrNull { abs(offerRects[it].centerX() - x) } ?: return
         if (nearest != offerIndex) {
             offerIndex = nearest
-            invalidate()
+            refloat()
         }
     }
 
@@ -538,8 +734,18 @@ class KeyboardView(
     private fun press(index: Int) {
         pressed = index
         longPressed = false
+        sliding = false
+        showPopup(index)
         if (index < 0) return
-        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        KeyFeedback.tap(
+            this,
+            when (keys[index].action) {
+                KeyAction.Backspace -> AudioManager.FX_KEYPRESS_DELETE
+                KeyAction.Space -> AudioManager.FX_KEYPRESS_SPACEBAR
+                KeyAction.Enter -> AudioManager.FX_KEYPRESS_RETURN
+                else -> AudioManager.FX_KEYPRESS_STANDARD
+            },
+        )
         if (isLanguageKey(index)) postDelayed(spaceHeld, LONG_PRESS_MS)
         if (keys[index].alternates.isNotEmpty()) postDelayed(offerHeld, OFFER_PRESS_MS)
         val action = keys[index].action
@@ -557,10 +763,17 @@ class KeyboardView(
         removeCallbacks(spaceHeld)
         removeCallbacks(offerHeld)
         val offered = if (offers.isNotEmpty()) offerTexts.getOrNull(offerIndex) else null
-        offers = emptyList()
+        if (offers.isNotEmpty()) {
+            offers = emptyList()
+            refloat()
+        }
+        hidePopup(linger = commit)
         val index = pressed
+        val slid = sliding
         pressed = -1
         pointerId = -1
+        sliding = false
+        slideFrom = Float.NaN
         if (index < 0) return
         if (offered != null) {
             // Typed as if from the key itself, where the decoder expects its letter.
@@ -569,7 +782,8 @@ class KeyboardView(
             return
         }
         val action = keys[index].action
-        val held = longPressed && action == KeyAction.Space
+        // A Space that changed the language or moved the cursor types no space.
+        val held = (longPressed || slid) && action == KeyAction.Space
         longPressed = false
         if (commit && !repeats(action) && !held) onKey(action, PointF(touch.x, touch.y))
         invalidate()
@@ -580,8 +794,25 @@ class KeyboardView(
         const val GLIDE_START = 0.8
         const val MAX_GLIDE_POINTS = 2_000
 
+        /** How often the strip shows what a glide under the finger gives so far. */
+        const val GLIDE_SHOW_MS = 120L
+
         /** A row's height at 100%. */
         const val ROW_DP = 54f
+
+        /** The lowest a row gets on a low screen. */
+        const val MIN_ROW_DP = 32f
+
+        /** A pressed letter's box is at least this wide, and shows this long after a quick tap. */
+        const val POPUP_MIN_DP = 44f
+        const val POPUP_LINGER_MS = 70L
+
+        /** Keys wider than this (in key units) show no box. */
+        const val POPUP_MAX_WIDTH = 1.3f
+
+        /** How far a finger slides on Space before the cursor moves, and for each further character. */
+        const val SLIDE_START_DP = 18f
+        const val SLIDE_STEP_DP = 10f
 
         /** An icon on a key, at 100%. */
         const val ICON_DP = 24f
@@ -593,5 +824,8 @@ class KeyboardView(
 
         /** How long a press stays on a key before its alternates show. */
         const val OFFER_PRESS_MS = 350L
+
+        /** How far the finger moves before it picks another alternate than the first. */
+        const val OFFER_SLOP_DP = 6f
     }
 }

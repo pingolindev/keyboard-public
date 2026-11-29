@@ -27,6 +27,31 @@ class KeyboardSettings(context: Context) {
         get() = prefs.getBoolean(AUTO_SPACE, true)
         set(value) = prefs.edit().putBoolean(AUTO_SPACE, value).apply()
 
+    /** Two spaces after a word make a period and a space. */
+    var doubleSpace: Boolean
+        get() = prefs.getBoolean(DOUBLE_SPACE, true)
+        set(value) = prefs.edit().putBoolean(DOUBLE_SPACE, value).apply()
+
+    /** A row of digits above the letters. */
+    var numberRow: Boolean
+        get() = prefs.getBoolean(NUMBER_ROW, false)
+        set(value) = prefs.edit().putBoolean(NUMBER_ROW, value).apply()
+
+    /** A pressed letter shows above the finger. */
+    var keyPopup: Boolean
+        get() = prefs.getBoolean(KEY_POPUP, true)
+        set(value) = prefs.edit().putBoolean(KEY_POPUP, value).apply()
+
+    /** A key press is felt, where the phone's own touch vibration is on. */
+    var vibrate: Boolean
+        get() = prefs.getBoolean(VIBRATE, true)
+        set(value) = prefs.edit().putBoolean(VIBRATE, value).apply()
+
+    /** A key press is heard. */
+    var sound: Boolean
+        get() = prefs.getBoolean(SOUND, false)
+        set(value) = prefs.edit().putBoolean(SOUND, value).apply()
+
     /** A typed word that names an emoji offers it in the strip. */
     var suggestEmoji: Boolean
         get() = prefs.getBoolean(SUGGEST_EMOJI, true)
@@ -104,7 +129,10 @@ class KeyboardSettings(context: Context) {
         prefs.registerOnSharedPreferenceChangeListener(listener)
 
     /** What an export holds of these settings. */
-    fun snapshot() = SettingsSnapshot(suggestions, autocorrect, learnWords, languages, language, theme, heightPercent, autoIncognito, autoSpace, suggestEmoji)
+    fun snapshot() = SettingsSnapshot(
+        suggestions, autocorrect, learnWords, languages, language, theme, heightPercent, autoIncognito, autoSpace, suggestEmoji,
+        doubleSpace, keyPopup, vibrate, sound, numberRow,
+    )
 
     fun restore(s: SettingsSnapshot) {
         suggestions = s.suggestions
@@ -117,6 +145,11 @@ class KeyboardSettings(context: Context) {
         autoIncognito = s.autoIncognito
         autoSpace = s.autoSpace
         suggestEmoji = s.suggestEmoji
+        doubleSpace = s.doubleSpace
+        keyPopup = s.keyPopup
+        vibrate = s.vibrate
+        sound = s.sound
+        numberRow = s.numberRow
     }
 
     companion object {
@@ -126,6 +159,11 @@ class KeyboardSettings(context: Context) {
         const val HEIGHT = "height_percent"
         const val AUTO_INCOGNITO = "auto_incognito"
         const val AUTO_SPACE = "auto_space"
+        const val DOUBLE_SPACE = "double_space"
+        const val KEY_POPUP = "key_popup"
+        const val VIBRATE = "vibrate"
+        const val SOUND = "sound"
+        const val NUMBER_ROW = "number_row"
         private const val SUGGEST_EMOJI = "suggest_emoji"
         private const val FILE = "settings"
         private const val SUGGESTIONS = "suggestions"
@@ -153,4 +191,9 @@ data class SettingsSnapshot(
     val autoIncognito: Boolean = true,
     val autoSpace: Boolean = true,
     val suggestEmoji: Boolean = true,
+    val doubleSpace: Boolean = true,
+    val keyPopup: Boolean = true,
+    val vibrate: Boolean = true,
+    val sound: Boolean = false,
+    val numberRow: Boolean = false,
 )

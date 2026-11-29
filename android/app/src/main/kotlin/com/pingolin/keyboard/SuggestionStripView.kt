@@ -15,7 +15,6 @@ import android.os.Bundle
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.TypedValue
-import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.accessibility.AccessibilityEvent
@@ -262,7 +261,7 @@ class SuggestionStripView(
                 pressed = NONE
                 invalidate()
                 if (hit) {
-                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    KeyFeedback.tap(this)
                     activate(item)
                 }
             }

@@ -73,9 +73,13 @@ pub struct Key {
     pub action: KeyAction,
     /// Width relative to a letter key, which is 1.0.
     pub width: f32,
-    /// What a long press offers instead (accented letters, other quotes),
-    /// most likely first. Typed like `action`'s text.
+    /// What a long press offers instead (accented letters, other quotes, a
+    /// digit on the top row of letters), most likely first. Typed like
+    /// `action`'s text.
     pub alternates: Vec<String>,
+    /// Shown small in the key's corner: the digit a long press offers.
+    /// Empty for most keys.
+    pub hint: String,
 }
 
 /// A layout: rows of keys, top to bottom.
@@ -227,6 +231,7 @@ fn key(label: &str, action: KeyAction, width: f32) -> Key {
         action,
         width,
         alternates: Vec::new(),
+        hint: String::new(),
     }
 }
 
@@ -369,17 +374,69 @@ fn bottom_row_with(switch_label: &str, switch_to: &str, left: &str, right: &str)
 }
 
 fn letters(id: &str, rows: &[&str; 3]) -> KeyboardLayout {
+    let mut top = text_keys(rows[0]);
+    add_digits(&mut top);
     let mut third = vec![key("", KeyAction::Shift, 1.5)];
     third.extend(text_keys(rows[2]));
     third.push(key("", KeyAction::Backspace, 1.5));
     KeyboardLayout {
         id: id.to_owned(),
-        rows: vec![
-            text_keys(rows[0]),
-            text_keys(rows[1]),
-            third,
-            bottom_row("?123", SYMBOLS),
-        ],
+        rows: vec![top, text_keys(rows[1]), third, bottom_row("?123", SYMBOLS)],
+    }
+}
+
+/// The digits on a long press of the top row of letters, 1 to 0 from the
+/// left as on the symbols, each shown small on its key. They come before the
+/// key's other offers; [`builtin_layout_for`] then puts a language's own
+/// letters first. A row of fewer than ten keys has the last digits on its
+/// last key.
+fn add_digits(row: &mut [Key]) {
+    let Some(last) = row.len().checked_sub(1) else {
+        return;
+    };
+    for (i, digit) in "1234567890".chars().enumerate() {
+        let key = &mut row[i.min(last)];
+        if i <= last {
+            key.hint = digit.to_string();
+        }
+        key.alternates
+            .insert(i.saturating_sub(last), digit.to_string());
+    }
+}
+
+/// `layout` with a row of digits on top, as wide as its widest row. The
+/// digits its top row of letters offered on a long press are left out: they
+/// are a tap away now.
+#[uniffi::export]
+pub fn with_number_row(layout: KeyboardLayout) -> KeyboardLayout {
+    let widest = layout
+        .rows
+        .iter()
+        .map(|row| row.iter().map(|k| k.width).sum::<f32>())
+        .fold(0.0, f32::max);
+    let width = if widest > 0.0 { widest / 10.0 } else { 1.0 };
+    let digits = "1234567890"
+        .chars()
+        .map(|c| text_key(&c.to_string(), width))
+        .collect();
+    let mut rows = vec![digits];
+    for row in layout.rows {
+        rows.push(
+            row.into_iter()
+                .map(|mut key| {
+                    if !key.hint.is_empty() {
+                        key.hint.clear();
+                        key.alternates
+                            .retain(|a| !a.chars().all(|c| c.is_ascii_digit()));
+                    }
+                    key
+                })
+                .collect(),
+        );
+    }
+    KeyboardLayout {
+        id: layout.id,
+        rows,
     }
 }
 
@@ -640,13 +697,19 @@ mod tests {
         assert_eq!(offers("pl", "e")[0], "ę");
         assert_eq!(offers("cs", "e")[..2], ["é", "ě"]);
         assert_eq!(offers("ro", "a")[..2], ["ă", "â"]);
-        assert_eq!(offers("en-US", "e")[0], "é", "the general order elsewhere");
+        assert_eq!(
+            offers("en-US", "e")[..2],
+            ["3", "é"],
+            "the digit, then the general order elsewhere"
+        );
+        assert_eq!(offers("pl", "e")[..2], ["ę", "3"], "the digit comes next");
         assert_eq!(
             offers("pl", "e").len(),
             offers("en-US", "e").len(),
             "nothing is lost"
         );
-        assert!(offers("pl", "q").is_empty());
+        assert_eq!(offers("pl", "q"), ["1"]);
+        assert!(offers("pl", "f").is_empty());
         let greek = builtin_layout_for("greek".to_owned(), "el".to_owned()).unwrap();
         let alpha = greek
             .rows
@@ -655,6 +718,91 @@ mod tests {
             .find(|k| k.label == "α")
             .unwrap();
         assert_eq!(alpha.alternates, ["ά"]);
+    }
+
+    #[test]
+    fn the_top_row_of_letters_offers_the_digits() {
+        for (id, rows) in LETTER_LAYOUTS {
+            let layout = builtin_layout((*id).to_owned()).unwrap();
+            let top = &layout.rows[0];
+            let hints: String = top.iter().map(|k| k.hint.as_str()).collect();
+            let keys = rows[0].chars().count().min(10);
+            assert_eq!(hints, "1234567890"[..keys], "{id}: what the keys show");
+            for key in top.iter().filter(|k| !k.hint.is_empty()) {
+                assert_eq!(key.alternates[0], key.hint, "{id}: a long press types it");
+            }
+            let offered: Vec<&String> = top.iter().flat_map(|k| &k.alternates).collect();
+            for digit in '0'..='9' {
+                assert_eq!(
+                    offered.iter().filter(|o| ***o == digit.to_string()).count(),
+                    1,
+                    "{id}: {digit} once"
+                );
+            }
+            // In order on a short row's last key too: 9 0, not 0 9.
+            let digits: String = offered
+                .iter()
+                .filter(|o| o.chars().all(|c| c.is_ascii_digit()))
+                .map(|o| o.as_str())
+                .collect();
+            assert_eq!(digits, "1234567890", "{id}");
+            for key in layout.rows[1..].iter().flatten() {
+                assert!(key.hint.is_empty(), "{id}: only the top row");
+            }
+        }
+        // No other layout shows hints.
+        for id in [SYMBOLS, MORE_SYMBOLS, NUMBERS, PHONE, DATE_TIME, EDITING] {
+            let layout = builtin_layout(id.to_owned()).unwrap();
+            assert!(
+                layout.rows.iter().flatten().all(|k| k.hint.is_empty()),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_row_goes_on_top_and_takes_the_digits_off_the_letters() {
+        for (id, _) in LETTER_LAYOUTS {
+            let plain = builtin_layout_for((*id).to_owned(), "fr".to_owned()).unwrap();
+            let layout = with_number_row(plain.clone());
+            assert_eq!(layout.id, plain.id);
+            assert_eq!(layout.rows.len(), plain.rows.len() + 1);
+            let digits: String = layout.rows[0].iter().map(|k| k.label.as_str()).collect();
+            assert_eq!(digits, "1234567890", "{id}");
+            let widest = plain.rows.iter().map(|r| row_width(r)).fold(0.0, f32::max);
+            assert!(
+                (row_width(&layout.rows[0]) - widest).abs() < 0.001,
+                "{id}: the digits fill the width"
+            );
+            for (with, without) in layout.rows[1..]
+                .iter()
+                .flatten()
+                .zip(plain.rows.iter().flatten())
+            {
+                assert_eq!(with.label, without.label);
+                assert!(
+                    with.hint.is_empty(),
+                    "{id}: no digit shown on {}",
+                    with.label
+                );
+                let rest: Vec<&String> = without
+                    .alternates
+                    .iter()
+                    .filter(|a| !a.chars().all(|c| c.is_ascii_digit()))
+                    .collect();
+                assert_eq!(
+                    with.alternates.iter().collect::<Vec<_>>(),
+                    rest,
+                    "{id}: {}",
+                    with.label
+                );
+            }
+        }
+        // French keeps its own letters first on e.
+        let french =
+            with_number_row(builtin_layout_for("azerty".to_owned(), "fr".to_owned()).unwrap());
+        let e = french.rows[1].iter().find(|k| k.label == "e").unwrap();
+        assert_eq!(e.alternates[..2], ["é", "è"]);
     }
 
     #[test]

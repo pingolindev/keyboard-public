@@ -20,6 +20,14 @@
 //! dictionaries do not know (a name, slang). The first dictionary's letter
 //! pairs say how likely that is, so a typed word that looks like a word is kept
 //! and a jumble of keys is corrected.
+//!
+//! Three cases go beyond one word with slips in it. A word typed without its
+//! apostrophe ("hes", "theres") is that word before it is a commoner one
+//! with a letter too many. A word that is also another word with an
+//! apostrophe ("its", "it's") is changed only where the pairs know the word
+//! before it with the one and not with the other. And two words the pairs
+//! have one after the other, typed without the space between them or with a
+//! letter key hit in its place ("inthe", "inbthe"), get their space.
 
 use std::collections::HashMap;
 
@@ -51,9 +59,21 @@ pub struct Params {
     pub spatial_sigma: f32,
     /// Each letter of a completion not typed yet (ranking only).
     pub completion_char: f32,
-    /// The word differs from what was typed only in accents, apostrophes or
-    /// hyphens.
+    /// The word differs from what was typed only in accents or hyphens.
     pub accent: f32,
+    /// Added when the word is what was typed with its apostrophes put in
+    /// ("hes" for "he's"). Few people type them, and the word lists rate
+    /// contractions far below their real use: without this, "he" with an
+    /// extra letter outranks "he's".
+    pub apostrophe: f32,
+    /// The space between two words was not typed ("inthe").
+    pub missed_space: f32,
+    /// A letter typed where the space was meant ("inbthe") is read as the
+    /// space only if the tap was that close to the bar: at most this cost.
+    pub space_slip_max: f32,
+    /// How much likelier two words must be than a word the dictionaries do
+    /// not know before autocorrect puts a space into what was typed.
+    pub split_margin: f32,
     /// Candidates costing more are not searched for. Higher finds nothing
     /// the strip would show (examples/replay.rs) and searches far longer.
     pub max_cost: f32,
@@ -94,6 +114,10 @@ impl Default for Params {
             spatial_sigma: 0.4,
             completion_char: 0.4,
             accent: 0.5,
+            apostrophe: 4.0,
+            missed_space: 1.5,
+            space_slip_max: 2.0,
+            split_margin: 2.0,
             max_cost: 6.0,
             new_word_prior: -2.5,
             new_word_scale: 0.65,
@@ -441,6 +465,88 @@ pub(crate) fn context_bonus(
     }
 }
 
+/// The most frequent word spelled with exactly these key letters (in any
+/// case, with any apostrophes: "im" finds "I'm"), with its log-probability.
+fn word_with_key(
+    sources: &[Source<'_>],
+    key: &[char],
+    block_offensive: bool,
+) -> Option<(String, f32)> {
+    sources
+        .iter()
+        .filter_map(|s| {
+            let dict = s.dictionary;
+            let node = dict.find(key)?;
+            dict.entries(node)
+                .map(|id| (id, dict.entry(id)))
+                .filter(|(_, e)| {
+                    e.frequency > 0 && !(block_offensive && e.word_flags() & FLAG_OFFENSIVE != 0)
+                })
+                .max_by_key(|(_, e)| e.frequency)
+                .map(|(id, e)| {
+                    (
+                        dict.spelling(id, key),
+                        dict.log_probability(e.frequency) + s.bonus,
+                    )
+                })
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Two words typed as one: the space between them left out ("inthe"), or a
+/// letter key over the space bar hit in its place ("inbthe"). The likeliest
+/// two dictionary words with their score: how common the first word is and
+/// how likely the second follows it, less the cost of the slip. Only words
+/// the pairs have one after the other: any two words would also split
+/// "brainwash" and "commendable" when the dictionary lacks them.
+fn two_words(
+    sources: &[Source<'_>],
+    p: &Params,
+    presses: &[(char, Option<Point>)],
+    context: &Context,
+    block_offensive: bool,
+) -> Option<(String, String, f32)> {
+    let primary = sources.first()?;
+    let key: Vec<char> = presses.iter().map(|(c, _)| *c).collect();
+    let mut best: Option<(String, String, f32)> = None;
+    for i in 1..key.len() {
+        let Some((left, left_logp)) = word_with_key(sources, &key[..i], block_offensive) else {
+            continue;
+        };
+        // The first word follows what was typed before, like any word.
+        let left_logp = left_logp + context_bonus(sources, context, p, &left, left_logp);
+        let after_left = Context {
+            previous: Some(left.clone()),
+            ..Context::default()
+        };
+        let mut offer = |right_key: &[char], cost: f32| {
+            let Some((right, _)) = word_with_key(sources, right_key, block_offensive) else {
+                return;
+            };
+            let lower = right.to_lowercase();
+            let follows = sources
+                .iter()
+                .filter_map(|s| pair_log_probability(s.dictionary, &after_left, &lower))
+                .fold(f32::NEG_INFINITY, f32::max);
+            if !follows.is_finite() {
+                return;
+            }
+            let score = left_logp + follows - cost;
+            if best.as_ref().is_none_or(|b| score > b.2) {
+                best = Some((left.clone(), right, score));
+            }
+        };
+        offer(&key[i..], p.missed_space);
+        if i + 1 < key.len()
+            && let Some(cost) = primary.geometry.space_cost(key[i], presses[i].1, p)
+            && cost <= p.space_slip_max
+        {
+            offer(&key[i + 1..], cost);
+        }
+    }
+    best
+}
+
 /// Runs the decoder for the taps of one word. The first source is the main
 /// language. `rejected` says whether the user undid an autocorrection of this
 /// typed word (in lower case) before.
@@ -506,7 +612,18 @@ pub fn decode(
             let mut s =
                 found.score + source.bonus + context_bonus(sources, context, p, &spelling, logp);
             if found.key == key && spelling.to_lowercase() != typed_lower {
-                s -= p.accent;
+                // A word the user capitalized in mid-sentence is a name, and
+                // a name with an s is as likely several of them ("the
+                // Bernsteins") as "Bernstein's".
+                let name = case == Case::Capitalized && !context.sentence_start;
+                if !name
+                    && spelling.contains(text::is_apostrophe)
+                    && !typed.contains(text::is_apostrophe)
+                {
+                    s += p.apostrophe;
+                } else {
+                    s -= p.accent;
+                }
             }
             Scored {
                 text: text::apply_case(&spelling, case, turkic),
@@ -537,11 +654,72 @@ pub fn decode(
         .find_map(|s| s.dictionary.correction(&typed_lower))
         .map(|r| text::apply_case(r, case, turkic))
         .filter(|r| *r != typed);
-    outcome.autocorrect = if !request.autocorrect || rejected(&typed_lower) {
+    // A name the user capitalized in mid-sentence is likelier a new word.
+    let name_bonus = if case == Case::Capitalized && !context.sentence_start {
+        p.name_bonus
+    } else {
+        0.0
+    };
+    let letter_pairs = primary.dictionary.new_word_log_probability(&key);
+    let correctable = request.autocorrect && !rejected(&typed_lower) && shortcut.is_none();
+    // Two words run together: only where no single word explains the taps
+    // nearly as well, and where the letters would make an unlikely new word.
+    // Long words the dictionaries lack are often two words written as one
+    // (names of products and places): the letter pairs count in full here.
+    let split = if correctable && !outcome.typed_is_word && all_typed_known {
+        two_words(sources, p, &key_presses, context, request.block_offensive)
+            .filter(|(_, _, score)| {
+                let single = corrections
+                    .iter()
+                    .find(|c| c.text != typed)
+                    .map_or(f32::NEG_INFINITY, |c| c.score);
+                let new_word = p.new_word_prior + letter_pairs + name_bonus;
+                *score >= single && *score >= new_word + p.split_margin
+            })
+            .map(|(left, right, score)| {
+                let right = match case {
+                    Case::Upper => text::apply_case(&right, case, turkic),
+                    _ => right,
+                };
+                Scored {
+                    text: format!("{} {right}", text::apply_case(&left, case, turkic)),
+                    kind: Kind::Correction,
+                    score,
+                    cost: 0.0,
+                }
+            })
+    } else {
         None
-    } else if shortcut.is_some() {
-        shortcut.clone()
-    } else if outcome.typed_is_word || !all_typed_known {
+    };
+    outcome.autocorrect = if !correctable {
+        shortcut
+            .clone()
+            .filter(|_| request.autocorrect && !rejected(&typed_lower))
+    } else if let Some(two) = &split {
+        Some(two.text.clone())
+    } else if outcome.typed_is_word {
+        // "its" for "it's": both are words. The typed one is changed only
+        // where the pairs have the form with the apostrophe after the word
+        // before, and do not have the typed one there.
+        let follows = |word: &str| {
+            let lower = word.to_lowercase();
+            sources
+                .iter()
+                .any(|s| pair_log_probability(s.dictionary, context, &lower).is_some())
+                || context
+                    .user_followers
+                    .iter()
+                    .any(|(w, _)| w.to_lowercase() == lower)
+        };
+        corrections
+            .iter()
+            .filter(|c| c.cost == 0.0 && c.text != typed)
+            .filter(|c| {
+                c.text.contains(text::is_apostrophe) && !typed.contains(text::is_apostrophe)
+            })
+            .find(|c| follows(&c.text) && !follows(&typed))
+            .map(|c| c.text.clone())
+    } else if !all_typed_known {
         None
     } else {
         corrections
@@ -550,17 +728,17 @@ pub fn decode(
             .filter(|best| best.cost <= p.autocorrect_max_cost)
             .filter(|best| key.len() > 1 || best.cost == 0.0)
             .filter(|best| {
-                let mut new_word = p.new_word_prior
-                    + p.new_word_scale * primary.dictionary.new_word_log_probability(&key);
-                if case == Case::Capitalized && !context.sentence_start {
-                    new_word += p.name_bonus;
-                }
+                let new_word = p.new_word_prior + p.new_word_scale * letter_pairs + name_bonus;
                 best.score - new_word >= p.autocorrect_margin
             })
             .map(|best| best.text.clone())
     };
 
-    let mut all: Vec<Scored> = corrections.into_iter().chain(completions).collect();
+    let mut all: Vec<Scored> = corrections
+        .into_iter()
+        .chain(completions)
+        .chain(split)
+        .collect();
     all.sort_by(|x, y| y.score.total_cmp(&x.score));
     if let Some(s) = &shortcut {
         all.insert(

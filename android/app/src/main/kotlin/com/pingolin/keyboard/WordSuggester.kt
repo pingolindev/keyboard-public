@@ -4,6 +4,8 @@
 package com.pingolin.keyboard
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import com.pingolin.keyboard.engine.Dictionary
 import com.pingolin.keyboard.engine.GlideOptions
 import com.pingolin.keyboard.engine.KeyCenter
@@ -75,6 +77,9 @@ class Engine(context: Context) : WordSuggester {
     private var keys: List<KeyCenter> = emptyList()
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "keyboard-engine").apply { isDaemon = true } }
 
+    /** The engine's thread, for what typing asks of it. */
+    val work: Work = ThreadWork(worker, Handler(Looper.getMainLooper()))
+
     /**
      * The languages to type in, the current one first, and whether the
      * phone is unlocked: before the first unlock only built-in dictionaries
@@ -96,11 +101,6 @@ class Engine(context: Context) : WordSuggester {
             }
             s.refreshUserWords()
         }
-    }
-
-    /** Compiles newly known words here, not on the main thread. */
-    private fun refreshSoon(s: Suggester) {
-        worker.execute { s.refreshUserWords() }
     }
 
     /** The letter keys on screen, in view pixels. */
@@ -158,24 +158,25 @@ class Engine(context: Context) : WordSuggester {
         return engine.predict(options).map { it.text }
     }
 
-    override fun learn(word: String, context: WordContext) {
+    /** On the engine's thread, like what is asked of it: typing does not wait for it, and the order holds. */
+    override fun learn(word: String, context: WordContext) = worker.execute {
         val (m, s) = synchronized(lock) { model to suggester }
-        if (m == null || s == null) return
+        if (m == null || s == null) return@execute
         val previous = context.previous ?: if (context.sentenceStart) SENTENCE_START else null
         m.learn(s.learningForm(word, context.sentenceStart), previous, LearnedWords.today())
-        refreshSoon(s)
+        s.refreshUserWords()
         learned.saveSoon()
     }
 
-    override fun keep(word: String) {
+    override fun keep(word: String) = worker.execute {
         val (m, s) = synchronized(lock) { model to suggester }
-        if (m == null || s == null) return
+        if (m == null || s == null) return@execute
         m.keep(word, LearnedWords.today())
-        refreshSoon(s)
+        s.refreshUserWords()
         learned.saveSoon()
     }
 
-    override fun reject(word: String) {
+    override fun reject(word: String) = worker.execute {
         current()?.reject(word)
     }
 

@@ -31,6 +31,34 @@ fn suggester() -> &'static Arc<Suggester> {
     })
 }
 
+/// The same with the word pairs, as the app has it, and the space bar where
+/// the app draws it: four keys wide under c, v, b and n.
+fn with_pairs() -> &'static Arc<Suggester> {
+    static SUGGESTER: OnceLock<Arc<Suggester>> = OnceLock::new();
+    SUGGESTER.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dictionaries/en-US");
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let list = WordList::parse(
+            &read("words.tsv"),
+            &read("corrections.tsv"),
+            &read("metadata.tsv"),
+        )
+        .and_then(|l| l.with_pairs(&read("pairs.tsv")))
+        .expect("dictionaries/en-US parses");
+        let suggester = Suggester::new(Dictionary::new(build(&list).unwrap()).unwrap());
+        let mut keys = qwerty();
+        keys.push(KeyCenter {
+            text: " ".into(),
+            x: 5.5,
+            y: 1.3 * 3.0 + 0.65,
+            width: 4.0,
+            height: 1.3,
+        });
+        suggester.set_keys(keys);
+        suggester
+    })
+}
+
 /// The letter keys as the app places them (10 units wide, rows 1.3 tall).
 fn qwerty() -> Vec<KeyCenter> {
     let rows: [(&str, f32); 3] = [("qwertyuiop", 0.0), ("asdfghjkl", 0.5), ("zxcvbnm", 1.5)];
@@ -49,11 +77,10 @@ fn qwerty() -> Vec<KeyCenter> {
     keys
 }
 
-/// What a space commits after typing `word` with taps on the key centers.
-fn commit(word: &str, sentence_start: bool) -> String {
+/// Taps on the key centers for `word`.
+fn taps(word: &str) -> Vec<Tap> {
     let keys = qwerty();
-    let taps = word
-        .chars()
+    word.chars()
         .map(|c| {
             let lower = c.to_lowercase().next().unwrap();
             let position = keys
@@ -65,16 +92,29 @@ fn commit(word: &str, sentence_start: bool) -> String {
                 position,
             }
         })
-        .collect();
-    let options = SuggestOptions {
+        .collect()
+}
+
+fn options(previous: Option<&str>, sentence_start: bool) -> SuggestOptions {
+    SuggestOptions {
         autocorrect: true,
         block_offensive: true,
         sentence_start,
-        previous_word: None,
+        previous_word: previous.map(str::to_owned),
         max_results: 5,
         personal: true,
-    };
-    let out = suggester().suggest(taps, options);
+    }
+}
+
+/// What a space commits after typing `word` with taps on the key centers.
+fn commit(word: &str, sentence_start: bool) -> String {
+    let out = suggester().suggest(taps(word), options(None, sentence_start));
+    out.autocorrect.unwrap_or(out.typed)
+}
+
+/// The same with the word pairs, after `previous`.
+fn commit_after(previous: Option<&str>, word: &str, sentence_start: bool) -> String {
+    let out = with_pairs().suggest(taps(word), options(previous, sentence_start));
     out.autocorrect.unwrap_or(out.typed)
 }
 
@@ -142,6 +182,105 @@ fn words_typed_right_stay() {
 fn names_typed_with_a_capital_in_mid_sentence_stay() {
     let names = ["Pingolin", "Zork", "Yasmin", "Okonkwo"];
     check(&names.map(|w| (w, w)), false);
+}
+
+#[test]
+fn contractions_get_their_apostrophe() {
+    // The word list rates most of these far below their real use: a common
+    // word one letter away ("there", "you", "want") must not win.
+    check(
+        &[
+            ("hes", "he's"),
+            ("shes", "she's"),
+            ("theres", "there's"),
+            ("thats", "that's"),
+            ("whats", "what's"),
+            ("whos", "who's"),
+            ("youre", "you're"),
+            ("youll", "you'll"),
+            ("weve", "we've"),
+            ("theyre", "they're"),
+            ("itll", "it'll"),
+            ("wasnt", "wasn't"),
+            ("ive", "I've"),
+        ],
+        false,
+    );
+    check(&[("Theres", "There's"), ("Hes", "He's")], true);
+    // A capital the user typed in mid-sentence makes a name of it.
+    check(&[("Hes", "Hes")], false);
+    // Words of their own are left alone.
+    let words = ["its", "were", "well", "wed", "hell", "shell", "id"];
+    check(&words.map(|w| (w, w)), false);
+}
+
+#[test]
+fn the_word_before_tells_its_from_it_s() {
+    assert_eq!(commit_after(None, "Its", true), "It's");
+    assert_eq!(commit_after(Some("think"), "its", false), "it's");
+    // Where the pairs have "its", or neither, it stays.
+    assert_eq!(commit_after(Some("of"), "its", false), "its");
+    assert_eq!(commit_after(None, "its", false), "its");
+    assert_eq!(commit_after(Some("zebra"), "its", false), "its");
+    // "Well" starts sentences too.
+    assert_eq!(commit_after(None, "Well", true), "Well");
+    assert_eq!(commit_after(Some("they"), "were", false), "were");
+}
+
+#[test]
+fn a_missed_space_is_put_back() {
+    for (typed, want) in [
+        ("inthe", "in the"),
+        ("ofthe", "of the"),
+        ("tothe", "to the"),
+        ("iam", "I am"),
+        ("itis", "it is"),
+        ("idont", "I don't"),
+        ("ihave", "I have"),
+        ("doyou", "do you"),
+        ("thankyou", "thank you"),
+        ("alittle", "a little"),
+        ("isa", "is a"),
+    ] {
+        assert_eq!(commit_after(None, typed, false), want, "{typed}");
+    }
+    assert_eq!(commit_after(None, "Inthe", true), "In the");
+    assert_eq!(commit_after(None, "INTHE", false), "IN THE");
+    // One word with a slip in it stays one word.
+    for (typed, want) in [("teh", "the"), ("becuase", "because"), ("helo", "hello")] {
+        assert_eq!(commit_after(None, typed, false), want, "{typed}");
+    }
+    // Words the dictionary lacks are not cut in two, though both halves are
+    // words: only words the pairs have one after the other are.
+    for word in [
+        "bitcoin",
+        "livestream",
+        "blockchain",
+        "gameboard",
+        "nonsporting",
+    ] {
+        assert_eq!(commit_after(None, word, false), word);
+    }
+}
+
+#[test]
+fn a_letter_hit_in_place_of_the_space_bar_is_a_space() {
+    // "in", then a tap near the lower edge of b, then "the".
+    let low_b = Tap {
+        text: "b".into(),
+        position: Some(Point {
+            x: 6.0,
+            y: 1.3 * 2.0 + 1.2,
+        }),
+    };
+    let mut typed = taps("in");
+    typed.push(low_b);
+    typed.extend(taps("the"));
+    let out = with_pairs().suggest(typed, options(None, false));
+    assert_eq!(out.autocorrect.as_deref(), Some("in the"));
+    // The same letters with the b hit in its middle: not a slip onto the bar.
+    let out = with_pairs().suggest(taps("inbthe"), options(None, false));
+    assert_ne!(out.autocorrect.as_deref(), Some("in the"));
 }
 
 /// The words a glide straight through the key centers of `word` gives.

@@ -26,6 +26,30 @@ class KeyboardExportTest {
     }
 
     @Test
+    fun everySettingRoundTrips() {
+        // Each one away from its default: one that is not written or not read comes back changed.
+        val changed = settings.copy(
+            suggestions = false,
+            autocorrect = true,
+            learnWords = false,
+            heightPercent = 120,
+            autoIncognito = false,
+            autoSpace = false,
+            suggestEmoji = false,
+            doubleSpace = false,
+            keyPopup = false,
+            vibrate = false,
+            sound = true,
+            numberRow = true,
+        )
+        assertEquals(changed, KeyboardExport.read(KeyboardExport.write(KeyboardExport.Contents(changed, null)))!!.settings)
+        // An export from before these settings leaves them as they come.
+        val old = """{"format":"pingolin-keyboard-export","version":1,"settings":{"suggestions":true,"languages":["en-US"]}}"""
+        val read = KeyboardExport.read(old)!!.settings!!
+        assertEquals(listOf(true, true, true, false, false), listOf(read.doubleSpace, read.keyPopup, read.vibrate, read.sound, read.numberRow))
+    }
+
+    @Test
     fun eachPartIsOptional() {
         val onlySettings = KeyboardExport.read(KeyboardExport.write(KeyboardExport.Contents(settings, null)))!!
         assertEquals(settings, onlySettings.settings)

@@ -16,7 +16,8 @@ import org.json.JSONObject
  *  "settings": {"suggestions": true, "autocorrect": true, "learn_words": true,
  *               "languages": ["en-US", "de"], "language": "en-US",
  *               "theme": "system", "height": 100, "auto_incognito": true, "auto_space": true,
- *               "suggest_emoji": true},
+ *               "suggest_emoji": true, "double_space": true, "key_popup": true, "vibrate": true,
+ *               "sound": false, "number_row": false},
  *  "words": {"format": "pingolin-keyboard-words", "version": 1, "words": [], "pairs": []},
  *  "clipboard": {"format": "pingolin-keyboard-clipboard", "version": 1, "clips": []}}
  * ```
@@ -49,7 +50,12 @@ object KeyboardExport {
                     .put("height", s.heightPercent)
                     .put("auto_incognito", s.autoIncognito)
                     .put("auto_space", s.autoSpace)
-                    .put("suggest_emoji", s.suggestEmoji),
+                    .put("suggest_emoji", s.suggestEmoji)
+                    .put("double_space", s.doubleSpace)
+                    .put("key_popup", s.keyPopup)
+                    .put("vibrate", s.vibrate)
+                    .put("sound", s.sound)
+                    .put("number_row", s.numberRow),
             )
         }
         contents.wordsJson?.let { root.put("words", JSONObject(it)) }
@@ -78,6 +84,11 @@ object KeyboardExport {
                     autoIncognito = s.optBoolean("auto_incognito", true),
                     autoSpace = s.optBoolean("auto_space", true),
                     suggestEmoji = s.optBoolean("suggest_emoji", true),
+                    doubleSpace = s.optBoolean("double_space", true),
+                    keyPopup = s.optBoolean("key_popup", true),
+                    vibrate = s.optBoolean("vibrate", true),
+                    sound = s.optBoolean("sound", false),
+                    numberRow = s.optBoolean("number_row", false),
                 )
             }
             val words = root.optJSONObject("words")?.toString()

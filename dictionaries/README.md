@@ -47,7 +47,9 @@ cd core
 cargo run --release -p pingolin-keyboard-dictc -- compile ../dictionaries/<tag> /tmp/<tag>.pkd
 cargo run --release --example replay -- ../dictionaries/<tag>
 cargo run --release --example replay -- ../dictionaries/<tag> --sentences <tatoeba>.tsv
+cargo run --release --example replay -- ../dictionaries/<tag> --spaces <tatoeba>.tsv
 ```
 
-`replay` measures autocorrect on simulated typing, and predictions with
-`--sentences` (see `core/engine/examples/replay.rs`).
+`replay` measures autocorrect on simulated typing, predictions with
+`--sentences`, and spaces left out between words with `--spaces` (see
+`core/engine/examples/replay.rs`).

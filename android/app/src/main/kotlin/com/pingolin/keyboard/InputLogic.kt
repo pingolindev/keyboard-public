@@ -21,6 +21,8 @@ data class InputPolicy(
     val attaching: String = ".,!?:;",
     /** A space follows punctuation typed right after a word, and a picked word. */
     val autoSpace: Boolean = false,
+    /** Two spaces after a word make a period and a space. */
+    val doubleSpace: Boolean = false,
 ) {
     companion object {
         val PLAIN = InputPolicy(compose = false, autocorrect = false, personal = false, learn = false)
@@ -36,23 +38,36 @@ data class InputPolicy(
  * word being typed again, so a suggestion can replace it.
  *
  * Positions are UTF-16 offsets, as Android reports them. The field reports
- * the cursor some time after each edit, so updates for earlier edits can
- * still arrive; an update that matches none of the recent positions means
- * the user moved the cursor, and the word being typed is left as it is.
+ * the cursor some time after each edit, and a slow app much later, when
+ * more edits have been made. Each edit's outcome is remembered until the
+ * field reports it; a report that is none of them means the user moved the
+ * cursor, and the word being typed is left as it is.
  */
 class InputLogic(
-    private val field: TextField,
+    textField: TextField,
     private val suggester: WordSuggester,
     /** The emoji a word stands for, if any. */
     private val emojiFor: (String) -> String? = { null },
+    /** Where suggestions are looked up: off the main thread in the app. */
+    private val work: Work = Work.Inline,
     private val onStrip: (Strip) -> Unit,
 ) {
+    /** The field, with the keyboard's own copy of the text around the cursor. */
+    private val field = TextCache(textField)
     private var policy = InputPolicy.PLAIN
     private val composing = StringBuilder()
     private val keys = ArrayList<TypedKey>()
     private var sentenceStart = false
     private var context = WordContext.NONE
+    /** The engine's answer for the word being typed; null until it has come. */
     private var suggestions: WordSuggestions? = null
+
+    /** The last question put to the engine for the strip: an answer to an earlier one is dropped. */
+    @Volatile
+    private var asked: Any? = null
+
+    /** What the strip shows. */
+    private var shown = Strip.EMPTY
 
     /** The word being typed was already in the field: a space keeps it as it is. */
     private var resumed = false
@@ -72,9 +87,47 @@ class InputLogic(
     /** That space came by itself (after punctuation or a picked word): a tap on Space adds no second one. */
     private var autoSpaced = false
 
+    /** When Space was last tapped after a word, for the period two taps make. */
+    private var spaceAt = NEVER
+
+    /** The period that two spaces just made: Delete gives the spaces back. */
+    private var periodFromSpaces = false
+
     private var cursor = UNKNOWN
     private var composeStart = UNKNOWN
-    private val recent = ArrayDeque<Int>()
+
+    /**
+     * What the field will report for the edits it has not reported yet, oldest
+     * first: the cursor, then where the word being typed starts and ends (-1
+     * without one).
+     */
+    private val expected = ArrayDeque<IntArray>()
+
+    /** The state the field last reported. */
+    private var reported: IntArray? = null
+
+    /** The field did not say where its cursor is: it is not asked again until it reports. */
+    private var unlocatable = false
+
+    /** The field has reported where the word being typed is: a report without one means there is none. */
+    private var reportsWord = false
+
+    /** A key press went to the field and it has not reported what came of it. */
+    private var settling = false
+
+    /** A report was not of the keyboard's own edits: the cursor moved, or the text changed. */
+    private var moved = false
+
+    /**
+     * A glide still under the finger: the question its last part asked the
+     * engine, null when there is none. Its words show in the strip in place
+     * of [shown]; nothing is typed before the finger lifts.
+     */
+    @Volatile
+    private var glideAsked: Any? = null
+
+    /** An answer about the glide under the finger is on its way: its next part waits for it. */
+    private var glideBusy = false
 
     /**
      * Cursor reports that arrived during an edit. An editor in the keyboard's
@@ -88,27 +141,42 @@ class InputLogic(
 
     val isComposing: Boolean get() = composing.isNotEmpty()
 
-    fun start(policy: InputPolicy, selStart: Int, selEnd: Int) = edit {
+    /**
+     * A field opens. [before] and [after] are the text around its cursor, if
+     * the field gave it with its start (it then is not asked).
+     */
+    fun start(policy: InputPolicy, selStart: Int, selEnd: Int, before: CharSequence? = null, after: CharSequence? = null) = edit {
         pending.clear()
         clearWord()
         resetSpaces()
+        field.reset()
+        if (selStart >= 0 && selStart == selEnd) field.seed(before, after)
         this.policy = policy
-        recent.clear()
+        glideAsked = null
+        expected.clear()
+        reported = null
+        unlocatable = false
+        reportsWord = false
+        settling = false
+        moved = false
         cursor = UNKNOWN
-        if (selStart >= 0 && selStart == selEnd) moveTo(selStart)
+        if (selStart >= 0 && selStart == selEnd) sync(selStart)
         if (policy.compose && cursor != UNKNOWN && field.textAfterCursor(1).isNullOrEmpty()) {
             showPredictions()
         } else {
-            onStrip(Strip.EMPTY)
+            show(Strip.EMPTY)
         }
     }
 
     fun finish() = edit {
         if (composing.isNotEmpty()) field.finishComposingText()
         clearWord()
+        expect()
         resetSpaces()
+        // A hardware keyboard may type on: the copy of the text is no longer kept.
+        field.forget()
         policy = InputPolicy.PLAIN
-        onStrip(Strip.EMPTY)
+        show(Strip.EMPTY)
     }
 
     /**
@@ -116,8 +184,10 @@ class InputLogic(
      * others go to the strip. What was being typed is committed first, and a
      * space goes before the new word after another word. [shift]: the case.
      */
-    fun onGlide(points: List<GlidePoint>, shift: ShiftState) = edit {
-        if (!policy.compose || points.size < 2) return@edit
+    fun onGlide(points: List<GlidePoint>, shift: ShiftState) = type {
+        if (!policy.compose || points.size < 2) return@type
+        // The glide is looked up here and now, after what the engine still has to answer.
+        work.finish()
         if (composing.isNotEmpty()) commitWord(" ", autocorrect = true)
         val before = field.textBeforeCursor(1)
         if (before?.lastOrNull()?.let(::isWordChar) == true) {
@@ -125,9 +195,11 @@ class InputLogic(
             advance(1)
         }
         resetSpaces()
+        // What may follow the word before is not shown: the glide's words are.
+        asked = null
         val wordContext = contextOf(field.textBeforeCursor(CONTEXT) ?: "")
         val words = suggester.glide(points, wordContext, policy.personal).map { cased(it, shift) }.distinct()
-        val word = words.firstOrNull() ?: return@edit
+        val word = words.firstOrNull() ?: return@type
         composeStart = cursor
         context = wordContext
         sentenceStart = wordContext.sentenceStart
@@ -143,7 +215,46 @@ class InputLogic(
         afterCompose()
         val result = WordSuggestions(word, typedIsWord = true, autocorrect = null, candidates = words.drop(1))
         suggestions = result
-        onStrip(Strip.arrange(word, result, applyAutocorrect = false, emojiFor = emojiFor))
+        show(Strip.arrange(word, result, applyAutocorrect = false, emojiFor = emojiFor))
+    }
+
+    /**
+     * The finger is still gliding: the words its path gives so far show in the
+     * strip. The engine is asked on its own thread, and not again before it
+     * has answered; the field is not asked anything.
+     */
+    fun onGlideMove(points: List<GlidePoint>, shift: ShiftState) {
+        if (!policy.compose || points.size < 2 || glideBusy) return
+        val wordContext = glideContext()
+        val personal = policy.personal
+        val question = Any()
+        glideAsked = question
+        glideBusy = true
+        work.run({ if (glideAsked === question) suggester.glide(points, wordContext, personal) else emptyList() }) { found ->
+            glideBusy = false
+            val words = found.map { cased(it, shift) }.distinct()
+            val word = words.firstOrNull()
+            if (glideAsked === question && word != null) {
+                val result = WordSuggestions(word, typedIsWord = true, autocorrect = null, candidates = words.drop(1))
+                onStrip(Strip.arrange(word, result, applyAutocorrect = false, emojiFor = emojiFor))
+            }
+        }
+    }
+
+    /** The glide under the finger ended, with or without a word: the strip shows its own again. */
+    fun onGlideCancel() {
+        if (glideAsked == null) return
+        glideAsked = null
+        onStrip(shown)
+    }
+
+    /**
+     * What the word of a glide follows, as far as the keyboard knows the text
+     * without asking: after a word the glide puts a space first.
+     */
+    private fun glideContext(): WordContext {
+        val before = field.known(CONTEXT) ?: return WordContext.NONE
+        return contextOf(if (before.lastOrNull()?.let(::isWordChar) == true) "$before " else before)
     }
 
     private fun cased(word: String, shift: ShiftState): String = when (shift) {
@@ -153,38 +264,40 @@ class InputLogic(
     }
 
     /** Pastes [text] from the clipboard history; the word being typed stays as typed. */
-    fun onPaste(text: String) = edit {
+    fun onPaste(text: String) = type {
         if (composing.isNotEmpty()) {
             field.finishComposingText()
             clearWord()
+            expect()
         }
         resetSpaces()
         field.commitText(text)
         advance(text.length)
-        onStrip(Strip.EMPTY)
+        show(Strip.EMPTY)
     }
 
     /** Writes what voice typing heard, with a space before it after a word. */
-    fun onVoice(text: String) = edit {
+    fun onVoice(text: String) = type {
         if (composing.isNotEmpty()) {
             field.finishComposingText()
             clearWord()
+            expect()
         }
         resetSpaces()
         val before = field.textBeforeCursor(1)
         val spaced = if (before.isNullOrEmpty() || before.last().isWhitespace()) text else " $text"
         field.commitText(spaced)
         advance(spaced.length)
-        onStrip(Strip.EMPTY)
+        show(Strip.EMPTY)
     }
 
     /** An emoji from the panel or its search: it ends the word being typed, as typed. */
-    fun onEmoji(text: String) = edit {
+    fun onEmoji(text: String) = type {
         if (composing.isNotEmpty()) commitWord(if (glided) " " else "", autocorrect = false)
         resetSpaces()
         field.commitText(text)
         advance(text.length)
-        onStrip(Strip.EMPTY)
+        show(Strip.EMPTY)
     }
 
     /** Before an editing key: the word being typed stays as typed. */
@@ -192,9 +305,10 @@ class InputLogic(
         if (composing.isNotEmpty()) {
             field.finishComposingText()
             clearWord()
+            expect()
         }
         resetSpaces()
-        onStrip(Strip.EMPTY)
+        show(Strip.EMPTY)
     }
 
     /** The same field with other rules (the language or incognito changed). */
@@ -204,13 +318,13 @@ class InputLogic(
     }
 
     /** A key typed [text]. [x] and [y] are where it was touched, if known. */
-    fun onText(text: String, x: Float?, y: Float?, autoShifted: Boolean) = edit {
+    fun onText(text: String, x: Float?, y: Float?, autoShifted: Boolean) = type {
         // A letter after a glided word starts the next word.
         if (glided && isWordText(text)) commitWord(" ", autocorrect = false)
         val continues = composing.isNotEmpty() && isConnector(text)
         if (!policy.compose || !(isWordText(text) || continues)) {
             separator(text)
-            return@edit
+            return@type
         }
         if (composing.isEmpty()) {
             if (field.textBeforeCursor(1)?.lastOrNull()?.let(::isWordChar) == true) {
@@ -221,8 +335,8 @@ class InputLogic(
                     field.commitText(text)
                     advance(text.length)
                     resetSpaces()
-                    onStrip(Strip.EMPTY)
-                    return@edit
+                    show(Strip.EMPTY)
+                    return@type
                 }
             } else {
                 startWord(autoShifted)
@@ -236,28 +350,61 @@ class InputLogic(
         refresh()
     }
 
-    fun onSpace() = edit {
+    /** Space was tapped at [now] (milliseconds on any clock). */
+    fun onSpace(now: Long = NEVER) = type {
         if (composing.isNotEmpty()) {
             commitWord(" ", autocorrect = true)
-            return@edit
+            spaceAt = now
+            return@type
         }
         if (autoSpaced && field.textBeforeCursor(1) == " ") {
             // The space is there already.
             autoSpaced = false
+            spaceAt = now
             showPredictions()
-            return@edit
+            return@type
+        }
+        if (endsSentence(now)) {
+            field.beginBatchEdit()
+            field.deleteBeforeCursor(1)
+            field.commitText(". ")
+            field.endBatchEdit()
+            advance(1)
+            resetSpaces()
+            periodFromSpaces = true
+            showPredictions()
+            return@type
         }
         field.commitText(" ")
         advance(1)
-        weakSpace = false
-        autoSpaced = false
-        undo = null
+        resetSpaces()
         showPredictions()
     }
 
-    fun onBackspace() = edit { backspace() }
+    /**
+     * Whether this tap on Space is the second in a row after a word: the two
+     * make a period. Not after a pause, which is two spaces meant as such.
+     */
+    private fun endsSentence(now: Long): Boolean {
+        if (!policy.doubleSpace || !weakSpace || spaceAt == NEVER || now == NEVER || now - spaceAt > DOUBLE_SPACE_MS) return false
+        val tail = field.textBeforeCursor(2) ?: return false
+        return tail.length == 2 && tail[1] == ' ' && (isWordChar(tail[0]) || tail[0] in CLOSING)
+    }
+
+    fun onBackspace() = type { backspace() }
 
     private fun backspace() {
+        if (periodFromSpaces && composing.isEmpty() && field.textBeforeCursor(2) == ". ") {
+            // The period was two spaces: they come back.
+            field.beginBatchEdit()
+            field.deleteBeforeCursor(2)
+            field.commitText("  ")
+            field.endBatchEdit()
+            expect()
+            resetSpaces()
+            show(Strip.EMPTY)
+            return
+        }
         if (composing.isNotEmpty()) {
             val last = keys.removeAt(keys.lastIndex)
             composing.setLength(composing.length - last.text.length)
@@ -270,7 +417,7 @@ class InputLogic(
                 field.finishComposingText()
                 clearWord()
                 if (start != UNKNOWN) moveTo(start) else cursor = UNKNOWN
-                onStrip(Strip.EMPTY)
+                show(Strip.EMPTY)
             } else {
                 field.setComposingText(composing.toString())
                 afterCompose()
@@ -280,10 +427,10 @@ class InputLogic(
         }
         val lastCorrection = undo
         resetSpaces()
-        onStrip(Strip.EMPTY)
+        show(Strip.EMPTY)
         if (lastCorrection != null) {
             val committed = lastCorrection.committed + lastCorrection.separator
-            if (field.textBeforeCursor(committed.length) == committed) {
+            if (field.fresh(committed.length) == committed) {
                 val restored = lastCorrection.typed + lastCorrection.separator
                 field.beginBatchEdit()
                 field.deleteBeforeCursor(committed.length)
@@ -302,18 +449,28 @@ class InputLogic(
             resume()
             return
         }
+        // The character before the cursor, an emoji as a whole. As an edit,
+        // not a key press: a slow app acts on a key press after the edits
+        // that follow it.
+        val last = if (policy.compose && cursor != UNKNOWN) field.textBeforeCursor(CLUSTER) else null
+        if (!last.isNullOrEmpty()) {
+            val start = clusterStart(last, last.length)
+            field.deleteCodePointsBeforeCursor(last.codePointCount(start, last.length))
+            advance(start - last.length)
+            return
+        }
+        // A selection, the start of the text, a field that is not typed in with words: the field's business.
         field.sendBackspace()
-        // Usually one character; the field's report corrects an emoji or a selection.
-        if (cursor > 0) moveTo(cursor - 1) else cursor = UNKNOWN
+        keyWasSent()
     }
 
     /** Delete held down: the word before the cursor goes as a whole, then the one before it. */
-    fun onDeleteWord() = edit { deleteWord() }
+    fun onDeleteWord() = type { deleteWord() }
 
     private fun deleteWord() {
         undo = null
         resetSpaces()
-        onStrip(Strip.EMPTY)
+        show(Strip.EMPTY)
         if (composing.isNotEmpty()) {
             val start = composeStart
             field.setComposingText("")
@@ -322,22 +479,28 @@ class InputLogic(
             if (start != UNKNOWN) moveTo(start) else cursor = UNKNOWN
             return
         }
-        val count = field.textBeforeCursor(DELETE_LOOKBACK)?.let(::lastWordLength) ?: 0
+        val count = field.fresh(DELETE_LOOKBACK)?.let(::lastWordLength) ?: 0
         if (count == 0) {
             // Nothing to read (an empty field, or one that hides its text): one Delete.
             field.sendBackspace()
-            if (cursor > 0) moveTo(cursor - 1) else cursor = UNKNOWN
+            keyWasSent()
             return
         }
         field.deleteBeforeCursor(count)
         if (cursor != UNKNOWN && cursor >= count) moveTo(cursor - count) else cursor = UNKNOWN
     }
 
-    /** A word or an emoji from the strip was tapped. */
-    fun onPick(slot: Slot) = edit {
+    /** A word or an emoji from the strip was tapped. Not one of a glide under another finger: that word is not typed yet. */
+    fun onPick(slot: Slot) {
+        if (glideAsked == null) pick(slot)
+    }
+
+    private fun pick(slot: Slot) = type {
+        // The tap was on the strip as it shows: an answer still on its way does not change it now.
+        asked = null
         if (composing.isEmpty()) {
             if (slot.role == Slot.Role.PREDICTION) pickPrediction(slot.text)
-            return@edit
+            return@type
         }
         val typed = composing.toString()
         val start = composeStart
@@ -364,19 +527,84 @@ class InputLogic(
      * Before Enter acts. A new line autocorrects like a space; a field action
      * (Send, Go) sends the word as typed.
      */
-    fun onEnter(isAction: Boolean) = edit {
+    fun onEnter(isAction: Boolean) = type {
         if (composing.isNotEmpty()) commitWord("", autocorrect = !isAction)
         // A line or a message does not end with a space that came by itself.
-        if (autoSpaced && field.textBeforeCursor(1) == " ") field.deleteBeforeCursor(1)
+        if (autoSpaced && field.textBeforeCursor(1) == " ") {
+            field.deleteBeforeCursor(1)
+            advance(-1)
+        }
         resetSpaces()
-        cursor = UNKNOWN
-        onStrip(Strip.EMPTY)
+        // What Enter does is the field's business: a new line, a sent message, the next field.
+        keyWasSent()
+        show(Strip.EMPTY)
     }
+
+    /**
+     * A key press went to the field, or is about to (Enter, an arrow, a
+     * shortcut). What it does is the field's business: its next report says
+     * where the cursor is.
+     */
+    fun keySent() = edit { keyWasSent() }
+
+    private fun keyWasSent() {
+        cursor = UNKNOWN
+        field.forget()
+        settling = true
+    }
+
+    /** Whether the field has reported something other than the keyboard's own edits since this was last asked. */
+    fun takeMoved(): Boolean = moved.also { moved = false }
+
+    /**
+     * The last [count] characters before the cursor, from the keyboard's copy
+     * when it has one. Null when the field does not say.
+     */
+    fun textBefore(count: Int): String? {
+        settle()
+        return field.textBeforeCursor(count)
+    }
+
+    /** Whether the text before the cursor is known without asking the field. */
+    fun knowsTextBefore(): Boolean = field.knowsBefore
 
     /** The field reports where its cursor and composing text are. */
     fun onSelectionUpdate(newStart: Int, newEnd: Int, composeFrom: Int, composeTo: Int) {
         pending.addLast(intArrayOf(newStart, newEnd, composeFrom, composeTo))
         if (depth == 0) edit { }
+    }
+
+    /** An edit that types or deletes: it starts from where the cursor is. */
+    private inline fun type(block: () -> Unit) = edit {
+        onGlideCancel()
+        settle()
+        locate()
+        block()
+    }
+
+    /**
+     * Before anything else goes to the field or is asked of it: the key
+     * presses sent to it are on their way, so that it takes them first.
+     */
+    private fun settle() {
+        if (!settling) return
+        settling = false
+        field.settle()
+    }
+
+    /**
+     * After an edit of unknown size the field's next report says where the
+     * cursor is. A slow app reports late: before the next edit, the field is
+     * asked once, and its answer is what that report will say.
+     */
+    private fun locate() {
+        if (cursor != UNKNOWN || unlocatable || !policy.compose) return
+        val position = field.cursor()
+        if (position == null) {
+            unlocatable = true
+            return
+        }
+        moveTo(position)
     }
 
     /** Runs an edit, then the cursor reports that arrived meanwhile, in order. */
@@ -402,33 +630,38 @@ class InputLogic(
 
     private fun selection(newStart: Int, newEnd: Int, composeFrom: Int, composeTo: Int) {
         val collapsed = newStart == newEnd
+        if (composeFrom >= 0) reportsWord = true
+        // An edit of the keyboard's own, on time or late.
+        if (collapsed && isOurs(newStart, composeFrom, composeTo)) return
         if (composing.isNotEmpty()) {
-            // Ours: the word as it is, or as it was a few edits ago (a longer
-            // word before a Delete) ending where the cursor recently was.
+            // The word being typed, as it is or as it was, with the cursor at its end.
             val ours = collapsed && composeFrom >= 0 && composeTo == newEnd &&
-                (composeTo - composeFrom <= composing.length || newEnd in recent) &&
+                composeTo - composeFrom <= composing.length &&
                 (composeStart == UNKNOWN || composeFrom == composeStart)
             if (ours) {
                 if (composeStart == UNKNOWN) composeStart = composeFrom
-                if (composeTo - composeFrom == composing.length) moveTo(newEnd)
+                if (composeTo - composeFrom == composing.length) sync(newEnd)
                 return
             }
-            if (collapsed && composeFrom < 0 && newStart in recent) return // late news of an earlier edit
+            moved = true
             field.finishComposingText()
             clearWord()
             resetSpaces()
-            onStrip(Strip.EMPTY)
+            show(Strip.EMPTY)
             adopt(newStart, newEnd)
             resume()
             return
         }
         if (collapsed && cursor == UNKNOWN) {
-            moveTo(newStart) // learn where an edit of unknown size left the cursor
+            // Where an edit of unknown size left the cursor: what a key press did.
+            moved = true
+            sync(newStart)
             return
         }
-        if (collapsed && (newStart == cursor || newStart in recent)) return
+        if (collapsed && newStart == cursor) return
+        moved = true
         resetSpaces()
-        onStrip(Strip.EMPTY)
+        show(Strip.EMPTY)
         adopt(newStart, newEnd)
         resume()
     }
@@ -445,7 +678,8 @@ class InputLogic(
         if (!policy.compose || cursor == UNKNOWN) return
         val after = field.textAfterCursor(1) ?: return
         if (after.isNotEmpty() && isWordChar(after[0])) return
-        val before = field.textBeforeCursor(MAX_WORD + CONTEXT) ?: return
+        // What becomes the word being typed is replaced by the next letter: read from the field.
+        val before = field.fresh(MAX_WORD + CONTEXT) ?: return
         val word = trailingWord(before)
         if (word.isEmpty() || word.length > MAX_WORD) return
         val start = cursor - word.length
@@ -461,12 +695,14 @@ class InputLogic(
         context = contextOf(before.substring(0, before.length - word.length))
         sentenceStart = context.sentenceStart
         resumed = true
+        expect()
         refresh()
     }
 
     private fun separator(text: String) {
         if (composing.isNotEmpty()) {
-            commitWord(text, autocorrect = true)
+            // A digit right behind letters makes a name of its own ("mp3", "b2b"): kept as typed.
+            commitWord(text, autocorrect = !isNumber(text))
             return
         }
         val attaches = text.length == 1 && policy.attaching.contains(text)
@@ -492,11 +728,13 @@ class InputLogic(
             autoSpaced = true
             showPredictions()
         } else {
-            onStrip(Strip.EMPTY)
+            show(Strip.EMPTY)
         }
     }
 
     private fun commitWord(separator: String, autocorrect: Boolean) {
+        // What a space does to the word is the engine's answer: it is waited for.
+        work.finish()
         val typed = composing.toString()
         val result = suggestions
         val corrected = result?.autocorrect
@@ -518,7 +756,7 @@ class InputLogic(
         if (learnable) learn(word, wordContext)
         weakSpace = separator == " " || space.isNotEmpty()
         autoSpaced = space.isNotEmpty()
-        if (separator == " " || space.isNotEmpty()) showPredictions() else onStrip(Strip.EMPTY)
+        if (separator == " " || space.isNotEmpty()) showPredictions() else show(Strip.EMPTY)
     }
 
     private fun pickPrediction(word: String) {
@@ -535,30 +773,69 @@ class InputLogic(
 
     private fun showPredictions() {
         if (!policy.compose || cursor == UNKNOWN) {
-            onStrip(Strip.EMPTY)
+            show(Strip.EMPTY)
             return
         }
         val before = field.textBeforeCursor(CONTEXT) ?: ""
         val wordContext = contextOf(before)
         // Only where a new word starts: after a space, or at a sentence start.
         if (!wordContext.sentenceStart && wordContext.previous == null) {
-            onStrip(Strip.EMPTY)
+            show(Strip.EMPTY)
             return
         }
         predictionContext = wordContext
-        onStrip(Strip.predictions(suggester.predict(wordContext, policy.personal)))
+        val personal = policy.personal
+        val question = Any()
+        asked = question
+        work.run({ if (asked === question) suggester.predict(wordContext, personal) else emptyList() }) { words ->
+            if (asked === question) show(Strip.predictions(words))
+        }
     }
 
+    /**
+     * Asks the engine about the word being typed. The answer comes when the
+     * engine has it: the strip shows it then, unless more was typed meanwhile.
+     */
     private fun refresh() {
         // Corrections are always asked for: the policy decides whether a space
         // applies them, and a word the engine would correct is not learned.
-        val result = suggester.suggest(keys.toList(), !resumed, WordContext(context.previous, sentenceStart), policy.personal)
-        suggestions = result
-        onStrip(Strip.arrange(composing.toString(), result, policy.autocorrect && !resumed, emojiFor))
+        val word = composing.toString()
+        val taps = keys.toList()
+        val first = !resumed
+        val wordContext = WordContext(context.previous, sentenceStart)
+        val personal = policy.personal
+        val corrects = policy.autocorrect && !resumed
+        val question = Any()
+        asked = question
+        suggestions = null
+        work.run({ if (asked === question) suggester.suggest(taps, first, wordContext, personal) else null }) { result ->
+            if (asked === question) {
+                suggestions = result
+                show(Strip.arrange(word, result, corrects, emojiFor))
+            }
+        }
     }
 
-    private fun learn(word: String, wordContext: WordContext) {
-        if (policy.learn) suggester.learn(word, wordContext)
+    /** Shows [strip] now: an answer still on its way from the engine is for something older. */
+    private fun show(strip: Strip) {
+        asked = null
+        shown = strip
+        // A glide under the finger shows its words until it ends.
+        if (glideAsked == null) onStrip(strip)
+    }
+
+    /**
+     * What was committed is learned. A correction of two words ("in the" for
+     * "inthe") is learned word by word, each after the one before it.
+     */
+    private fun learn(text: String, wordContext: WordContext) {
+        if (!policy.learn) return
+        var context = wordContext
+        for (word in text.split(' ')) {
+            if (word.isEmpty()) continue
+            suggester.learn(word, context)
+            context = WordContext(word, false)
+        }
     }
 
     /** The user kept a word against an autocorrection. */
@@ -591,6 +868,8 @@ class InputLogic(
         undo = null
         weakSpace = false
         autoSpaced = false
+        spaceAt = NEVER
+        periodFromSpaces = false
     }
 
     private fun afterCompose() {
@@ -601,20 +880,84 @@ class InputLogic(
         if (cursor != UNKNOWN) moveTo(cursor + delta)
     }
 
+    /** An edit of the keyboard's own left the cursor at [position]. */
     private fun moveTo(position: Int) {
         cursor = position
-        recent.addLast(position)
-        while (recent.size > RECENT) recent.removeFirst()
+        expect()
     }
 
+    /** Remembers the state the last edit leaves the field in, which the field will report. */
+    private fun expect() {
+        if (cursor == UNKNOWN) return
+        val state = state()
+        val last = expected.lastOrNull() ?: reported
+        if (last != null && last.contentEquals(state)) return
+        expected.addLast(state)
+        if (expected.size > EXPECTED) expected.removeFirst()
+    }
+
+    private fun state(): IntArray {
+        val word = composing.isNotEmpty() && composeStart != UNKNOWN
+        return intArrayOf(cursor, if (word) composeStart else -1, if (word) composeStart + composing.length else -1)
+    }
+
+    /**
+     * Whether the field reports the outcome of one of the keyboard's edits:
+     * the next one, a later one (it skipped some), or the last one once more.
+     * A field that has never said where the word being typed is goes by its
+     * cursor alone.
+     */
+    private fun isOurs(position: Int, composeFrom: Int, composeTo: Int): Boolean {
+        val index = expected.indexOfFirst { same(it, position, composeFrom, composeTo) }
+        if (index >= 0) {
+            repeat(index + 1) { reported = expected.removeFirst() }
+            return true
+        }
+        return reported?.let { same(it, position, composeFrom, composeTo) } == true
+    }
+
+    private fun same(state: IntArray, position: Int, composeFrom: Int, composeTo: Int): Boolean =
+        state[0] == position &&
+            ((state[1] == composeFrom && state[2] == composeTo) || (composeFrom < 0 && !reportsWord))
+
+    /** The field says its cursor is at [position]: nothing from before that is still to come. */
+    private fun sync(position: Int) {
+        cursor = position
+        unlocatable = false
+        settling = false
+        expected.clear()
+        reported = state()
+    }
+
+    /** The user moved the cursor, or the app changed the text: what was known of it is not. */
     private fun adopt(start: Int, end: Int) {
-        recent.clear()
-        if (start == end && start >= 0) moveTo(start) else cursor = UNKNOWN
+        field.forget()
+        if (start == end && start >= 0) {
+            sync(start)
+        } else {
+            cursor = UNKNOWN
+            unlocatable = false
+            settling = false
+            expected.clear()
+            reported = null
+        }
     }
 
     companion object {
         private const val UNKNOWN = -1
-        private const val RECENT = 8
+        /** Edits a slow app can be behind by and still be recognized. */
+        private const val EXPECTED = 64
+
+        /** Characters read back to find where the last one starts: more than any emoji has. */
+        private const val CLUSTER = 32
+
+        private const val NEVER = Long.MIN_VALUE
+
+        /** Two taps on Space this close make a period. */
+        private const val DOUBLE_SPACE_MS = 1000L
+
+        /** What a sentence can end with before its period: a quote, a bracket. */
+        private const val CLOSING = ")]}\"'”’»"
         /** Characters read before the cursor to find the previous word. */
         private const val CONTEXT = 64
         /** The longest word that can be typed again. */
@@ -644,6 +987,8 @@ class InputLogic(
                 else -> false
             }
         }
+
+        private fun isNumber(text: String): Boolean = text.isNotEmpty() && text.all(Character::isDigit)
 
         /** Apostrophes and hyphens continue a word ("don't", "e-mail"). */
         fun isConnector(text: String): Boolean = text == "'" || text == "’" || text == "-" || text == "‐"

@@ -22,11 +22,48 @@ private class FakeEditor : TextField {
 
     /** Report at once, inside the edit, as an editor in the keyboard's own process does. */
     var immediate = false
+
+    /** Report only the cursor, as fields do that never say where the word being typed is. */
+    var cursorOnly = false
     private var batch = 0
     private var changed = false
     private val reports = ArrayDeque<IntArray>()
 
+    /** What the keyboard was last told: at first, where the field's cursor is when it opens. */
+    private var last: IntArray? = null
+
+    /**
+     * Key presses the field has not acted on yet. A field puts a key press
+     * behind the edits it already holds, so an edit sent right after one can
+     * come first. Once the field has answered a question, the key presses
+     * before it are ahead of whatever is sent next.
+     */
+    private val keys = ArrayDeque<() -> Unit>()
+    private var keysFirst = false
+
+    /** How often the field was asked for its text, where its cursor is, and to settle. */
+    var reads = 0
+    var asked = 0
+    var settled = 0
+
+    /** Some time passes: the field acts on the key presses it holds. */
+    fun idle() {
+        keysFirst = false
+        while (keys.isNotEmpty()) keys.removeFirst()()
+    }
+
+    /** An edit or a question arrives. */
+    private fun arrives() {
+        if (keysFirst) idle()
+    }
+
+    /** A question was answered. */
+    private fun answered() {
+        if (keys.isNotEmpty()) keysFirst = true
+    }
+
     override fun setComposingText(text: String) {
+        arrives()
         val (from, to) = region()
         this.text.replace(from, to, text)
         if (text.isEmpty()) {
@@ -41,6 +78,7 @@ private class FakeEditor : TextField {
     }
 
     override fun commitText(text: String) {
+        arrives()
         val (from, to) = region()
         this.text.replace(from, to, text)
         composeFrom = -1
@@ -50,34 +88,77 @@ private class FakeEditor : TextField {
     }
 
     override fun finishComposingText() {
+        arrives()
         composeFrom = -1
         composeTo = -1
         report()
     }
 
     override fun deleteBeforeCursor(count: Int) {
+        arrives()
         val from = maxOf(0, cursor - count)
         text.delete(from, cursor)
         cursor = from
         report()
     }
 
-    override fun textBeforeCursor(count: Int): String = text.substring(maxOf(0, cursor - count), cursor)
+    override fun deleteCodePointsBeforeCursor(count: Int) {
+        arrives()
+        var from = cursor
+        repeat(count) { if (from > 0) from = text.offsetByCodePoints(from, -1) }
+        text.delete(from, cursor)
+        cursor = from
+        report()
+    }
 
-    override fun textAfterCursor(count: Int): String = text.substring(cursor, minOf(text.length, cursor + count))
+    override fun textBeforeCursor(count: Int): String {
+        arrives()
+        reads++
+        return text.substring(maxOf(0, cursor - count), cursor).also { answered() }
+    }
+
+    override fun textAfterCursor(count: Int): String {
+        arrives()
+        reads++
+        return text.substring(cursor, minOf(text.length, cursor + count)).also { answered() }
+    }
+
+    override fun cursor(): Int {
+        arrives()
+        asked++
+        return cursor.also { answered() }
+    }
+
+    override fun settle() {
+        arrives()
+        settled++
+        answered()
+    }
+
+    /** The Enter key, as a multi-line field takes it. */
+    fun newline() {
+        keys.addLast {
+            text.insert(cursor, "\n")
+            cursor++
+            report()
+        }
+    }
 
     override fun setComposingRegion(start: Int, end: Int) {
+        arrives()
         composeFrom = start
         composeTo = end
         report()
     }
 
     override fun sendBackspace() {
-        if (cursor > 0) {
-            text.deleteCharAt(cursor - 1)
-            cursor--
+        keys.addLast {
+            if (cursor > 0) {
+                text.deleteCharAt(cursor - 1)
+                cursor--
+            }
+            report()
         }
-        report()
     }
 
     override fun beginBatchEdit() {
@@ -97,36 +178,73 @@ private class FakeEditor : TextField {
             return
         }
         changed = false
-        reports.addLast(intArrayOf(cursor, cursor, composeFrom, composeTo))
+        val state = if (cursorOnly) intArrayOf(cursor, cursor, -1, -1) else intArrayOf(cursor, cursor, composeFrom, composeTo)
+        // As Android does, nothing is reported when nothing changed.
+        if (state.contentEquals(last)) return
+        last = state
+        reports.addLast(state)
         if (immediate) deliver()
     }
 
     /** Hands the queued cursor reports to the logic, as Android does after the edit. */
     fun deliver() {
+        idle()
         while (reports.isNotEmpty()) {
             val r = reports.removeFirst()
             logic?.onSelectionUpdate(r[0], r[1], r[2], r[3])
         }
     }
 
-    /** Holds the reports back, to deliver them late. */
-    fun takeReports(): List<IntArray> = reports.toList().also { reports.clear() }
+    /** Holds the reports back, to deliver them late. A field that is [behind] has not acted on its key presses. */
+    fun takeReports(behind: Boolean = false): List<IntArray> {
+        if (!behind) idle()
+        return reports.toList().also { reports.clear() }
+    }
 
     fun deliver(reports: List<IntArray>) = reports.forEach { logic?.onSelectionUpdate(it[0], it[1], it[2], it[3]) }
 
+    /** The field opens with its text and cursor as they are now. */
+    fun opened() {
+        last = intArrayOf(cursor, cursor, composeFrom, composeTo)
+    }
+
     /** The user taps somewhere in the text. */
     fun tap(position: Int) {
+        idle()
         cursor = position
+        last = intArrayOf(position, position, composeFrom, composeTo)
         logic?.onSelectionUpdate(position, position, composeFrom, composeTo)
         deliver()
     }
 
-    override fun toString(): String = text.toString()
+    override fun toString(): String {
+        idle()
+        return text.toString()
+    }
+}
+
+/** The engine's thread, by hand: an answer comes when the test says so. */
+private class LateWork : Work {
+    private val waiting = ArrayDeque<() -> Unit>()
+    val size: Int get() = waiting.size
+
+    override fun <T> run(task: () -> T, done: (T) -> Unit) {
+        waiting.addLast { done(task()) }
+    }
+
+    override fun finish() {
+        while (waiting.isNotEmpty()) waiting.removeFirst()()
+    }
+
+    /** The oldest answer arrives. */
+    fun answer() {
+        if (waiting.isNotEmpty()) waiting.removeFirst()()
+    }
 }
 
 /** Canned engine answers: a fixed autocorrection per typed word, and pairs. */
 private class FakeSuggester : WordSuggester {
-    val fixes = mutableMapOf("teh" to "the", "Teh" to "The", "dont" to "don't", "helo" to "hello")
+    val fixes = mutableMapOf("teh" to "the", "Teh" to "The", "dont" to "don't", "helo" to "hello", "inthe" to "in the")
     val words = setOf("the", "then", "they", "hello", "help", "there", "how", "are", "you")
     val next = mapOf("hello" to listOf("there", "you"), "how" to listOf("are"), "are" to listOf("you"))
     val learned = mutableListOf<Pair<String, WordContext>>()
@@ -149,9 +267,11 @@ private class FakeSuggester : WordSuggester {
     /** What a glide gives: set by a test. */
     var glides = listOf("hello", "help", "hell")
     var lastGlideContext: WordContext? = null
+    var glidesAsked = 0
 
     override fun glide(points: List<GlidePoint>, context: WordContext, personal: Boolean): List<String> {
         lastGlideContext = context
+        glidesAsked++
         personalAsked += personal
         return glides
     }
@@ -190,6 +310,7 @@ class InputLogicTest {
     private fun start(policy: InputPolicy = prose, existing: String = "", cursor: Int = existing.length) {
         editor.text.append(existing)
         editor.cursor = cursor
+        editor.opened()
         logic.start(policy, cursor, cursor)
     }
 
@@ -650,6 +771,98 @@ class InputLogicTest {
     }
 
     @Test
+    fun aGlideUnderTheFingerShowsItsWordsAndTypesNothing() {
+        start()
+        type("how ")
+        val before = strip
+        logic.onGlideMove(path, ShiftState.OFF)
+        assertEquals("how ", editor.toString())
+        assertTrue(words().contains("hello"))
+        assertEquals("the word follows the one before", WordContext("how", false), engine.lastGlideContext)
+        val shown = strip
+        // The finger lifts: the same words, and the best is typed.
+        glide()
+        assertEquals("how hello", editor.toString())
+        assertEquals(shown, strip)
+        assertTrue(shown != before)
+    }
+
+    @Test
+    fun aGlideGivenUpLeavesTheStripAsItWas() {
+        start()
+        type("how ")
+        val before = strip
+        logic.onGlideMove(path, ShiftState.OFF)
+        assertTrue(strip != before)
+        logic.onGlideCancel()
+        assertEquals(before, strip)
+        assertEquals("how ", editor.toString())
+        // And what is typed next is as ever.
+        type("are ")
+        assertEquals("how are ", editor.toString())
+    }
+
+    @Test
+    fun aGlideRightAfterAWordIsShownAsItWillBeTyped() {
+        start()
+        type("how")
+        logic.onGlideMove(path, ShiftState.ONCE)
+        // The glide will put a space after "how": its word follows "how", and shows with the capital Shift gives it.
+        assertEquals(WordContext("how", false), engine.lastGlideContext)
+        assertTrue(words().contains("Hello"))
+        assertEquals("how", editor.toString())
+    }
+
+    @Test
+    fun aTapOnTheStripDuringAGlideTypesNothing() {
+        start()
+        type("how ")
+        logic.onGlideMove(path, ShiftState.OFF)
+        logic.onPick(strip.slots.first { it?.text == "hello" }!!)
+        editor.deliver()
+        assertEquals("how ", editor.toString())
+    }
+
+    @Test
+    fun aGlideAsksTheEngineOnlyWhenItHasAnswered() {
+        val late = LateWork()
+        val logic = InputLogic(editor, engine, { null }, late) { strip = it }.also { editor.logic = it }
+        editor.opened()
+        logic.start(prose, 0, 0)
+        late.finish()
+        val before = strip
+        repeat(3) { logic.onGlideMove(path, ShiftState.OFF) }
+        assertEquals(1, late.size)
+        assertEquals(before, strip)
+        late.answer()
+        assertTrue(strip.slots.any { it?.text == "hello" })
+        logic.onGlideMove(path, ShiftState.OFF)
+        assertEquals(1, late.size)
+        // The finger lifts before that answer: it is not worked out any more, and not shown after the word.
+        val asked = engine.glidesAsked
+        logic.onGlide(path, ShiftState.OFF)
+        assertEquals("only the lifted glide is looked up", asked + 1, engine.glidesAsked)
+        assertEquals("hello", editor.toString())
+        val after = strip
+        late.finish()
+        assertEquals(after, strip)
+    }
+
+    @Test
+    fun aWordTypedBeforeAGlideIsStillCorrected() {
+        val late = LateWork()
+        val logic = InputLogic(editor, engine, { null }, late) { strip = it }.also { editor.logic = it }
+        editor.opened()
+        logic.start(prose, 0, 0)
+        late.finish()
+        // The engine has not answered for "teh" when the next word is glided.
+        for (c in "teh") logic.onText(c.toString(), 1f, 2f, false)
+        logic.onGlideMove(path, ShiftState.OFF)
+        logic.onGlide(path, ShiftState.OFF)
+        assertEquals("the hello", editor.toString())
+    }
+
+    @Test
     fun aGlideAfterAWordGetsASpace() {
         start(existing = "hi")
         glide()
@@ -813,6 +1026,330 @@ class InputLogicTest {
         type(" ")
         assertEquals("hello hello ", editor.toString())
         assertTrue(engine.learned.isEmpty())
+    }
+
+    /** Types [text] into a field whose cursor reports arrive [lag] edits late. */
+    private fun typedWithLag(lag: Int, text: String): String {
+        val editor = FakeEditor()
+        val logic = InputLogic(editor, FakeSuggester(), { null }) { }.also { editor.logic = it }
+        editor.opened()
+        logic.start(prose, 0, 0)
+        val late = ArrayDeque<IntArray>()
+        for (c in text) {
+            if (c == ' ') logic.onSpace() else logic.onText(c.toString(), 1f, 2f, false)
+            late.addAll(editor.takeReports())
+            while (late.size > lag) editor.deliver(listOf(late.removeFirst()))
+        }
+        editor.deliver(late.toList())
+        return editor.toString()
+    }
+
+    @Test
+    fun aFieldThatReportsLateGetsTheSameText() {
+        // A slow app: the report of a word's last letters comes when the next word has begun.
+        for (lag in listOf(1, 2, 3, 6, 12)) {
+            assertEquals("reports $lag edits late", "how are you there ", typedWithLag(lag, "how are you there "))
+        }
+    }
+
+    /**
+     * Plays [keys] into a new field: '<' is Delete, '/' Enter, '~' a glide, '^' a
+     * tap on the strip's first word. [deliver] hands over the reports made so far.
+     * With [work], the engine answers when [deliver] lets it.
+     */
+    private fun played(
+        keys: String,
+        behind: Boolean = false,
+        work: Work = Work.Inline,
+        deliver: (FakeEditor, MutableList<IntArray>) -> Unit,
+    ): String {
+        val editor = FakeEditor()
+        var shown = Strip.EMPTY
+        val logic = InputLogic(editor, FakeSuggester(), { null }, work) { shown = it }.also { editor.logic = it }
+        editor.opened()
+        logic.start(prose.copy(autoSpace = true), 0, 0)
+        val waiting = ArrayList<IntArray>()
+        for (c in keys) {
+            when (c) {
+                ' ' -> logic.onSpace()
+                '<' -> logic.onBackspace()
+                '/' -> {
+                    logic.onEnter(isAction = false)
+                    editor.newline()
+                }
+                '~' -> logic.onGlide(path, ShiftState.OFF)
+                // A glide that shows its words on the way.
+                '≈' -> {
+                    logic.onGlideMove(path, ShiftState.OFF)
+                    logic.onGlideMove(path, ShiftState.OFF)
+                    logic.onGlide(path, ShiftState.OFF)
+                }
+                // A glide given up.
+                '×' -> {
+                    logic.onGlideMove(path, ShiftState.OFF)
+                    logic.onGlideCancel()
+                }
+                '^' -> {
+                    // A tap is on what the strip shows: the engine's answer is there by then.
+                    work.finish()
+                    shown.slots.firstOrNull { it != null }?.let(logic::onPick)
+                }
+                else -> logic.onText(c.toString(), 1f, 2f, false)
+            }
+            waiting += editor.takeReports(behind)
+            deliver(editor, waiting)
+        }
+        waiting += editor.takeReports()
+        editor.deliver(waiting)
+        work.finish()
+        return editor.toString()
+    }
+
+    /** The shortest part of [keys] for which [a] and [b] still differ, with both results. */
+    private fun shortest(keys: String, a: (String) -> String, b: (String) -> String): String {
+        var best = keys
+        var changed = true
+        while (changed) {
+            changed = false
+            for (i in best.indices) {
+                val shorter = best.removeRange(i, i + 1)
+                if (a(shorter) != b(shorter)) {
+                    best = shorter
+                    changed = true
+                    break
+                }
+            }
+        }
+        fun show(text: String) = text.replace("\n", "/")
+        return "\"$best\" gives \"${show(a(best))}\" and \"${show(b(best))}\""
+    }
+
+    @Test
+    fun lateReportsNeverChangeWhatIsTyped() {
+        val seed = System.getenv("KEYBOARD_SEED")?.toLong() ?: 7L
+        val rounds = System.getenv("KEYBOARD_ROUNDS")?.toInt() ?: 400
+        val random = java.util.Random(seed)
+        val alphabet = "tehoawyurdn   ,.<</~^≈×"
+        repeat(rounds) { round ->
+            val keys = String(CharArray(8 + random.nextInt(40)) { alphabet[random.nextInt(alphabet.length)] })
+            val inTime = { k: String ->
+                played(k) { editor, waiting ->
+                    editor.deliver(waiting)
+                    waiting.clear()
+                }
+            }
+            val onTime = inTime(keys)
+            // What a glide shows on its way types nothing, and a glide given up is as if it had not been.
+            assertEquals("round $round, keys \"$keys\", without what glides show", inTime(keys.replace('≈', '~').replace("×", "")), onTime)
+            for (lag in listOf(1, 2, 3, 5, 9, 100)) {
+                val behind = { k: String ->
+                    played(k) { editor, waiting ->
+                        while (waiting.size > lag) editor.deliver(listOf(waiting.removeAt(0)))
+                    }
+                }
+                if (behind(keys) != onTime) {
+                    throw AssertionError("round $round, reports $lag edits late: " + shortest(keys, inTime, behind))
+                }
+            }
+            // A slow field: it acts on Enter and Delete key presses late, and reports late.
+            for (lag in listOf(0, 2, 7)) {
+                val slow = { k: String ->
+                    played(k, behind = true) { editor, waiting ->
+                        while (waiting.size > lag) editor.deliver(listOf(waiting.removeAt(0)))
+                    }
+                }
+                if (slow(keys) != onTime) {
+                    throw AssertionError("round $round, key presses late, reports $lag edits late: " + shortest(keys, inTime, slow))
+                }
+            }
+            // The engine answers late: after the next key or two, or only when a space waits for it.
+            for (pace in listOf(1, 2, 1000)) {
+                var n = 0
+                val late = LateWork()
+                val slowEngine = { k: String ->
+                    played(k, work = late) { editor, waiting ->
+                        editor.deliver(waiting)
+                        waiting.clear()
+                        if (++n % pace == 0) late.answer()
+                    }
+                }
+                if (slowEngine(keys) != onTime) {
+                    throw AssertionError("round $round, the engine answers every $pace keys: " + shortest(keys, inTime, slowEngine))
+                }
+            }
+            // A field that skips reports: only every third one arrives.
+            var n = 0
+            val skipping = played(keys) { editor, waiting ->
+                if (++n % 3 == 0 && waiting.isNotEmpty()) {
+                    editor.deliver(listOf(waiting.last()))
+                    waiting.clear()
+                }
+            }
+            assertEquals("round $round, keys \"$keys\", two of three reports skipped", onTime, skipping)
+            // A field that says everything twice.
+            val twice = played(keys) { editor, waiting ->
+                editor.deliver(waiting.flatMap { listOf(it, it) })
+                waiting.clear()
+            }
+            assertEquals("round $round, keys \"$keys\", every report twice", onTime, twice)
+        }
+    }
+
+    @Test
+    fun typingRightAfterEnterInASlowAppKeepsTheLineBreak() {
+        start()
+        type("how")
+        logic.onEnter(isAction = false)
+        editor.newline()
+        val late = editor.takeReports()
+        // The next word is under way before the field has reported the new line.
+        logic.onText("a", null, null, false)
+        logic.onText("r", null, null, false)
+        editor.deliver(late + editor.takeReports())
+        type("e ")
+        assertEquals("how\nare ", editor.toString())
+        assertEquals("asked once where the cursor is", 1, editor.asked)
+    }
+
+    @Test
+    fun aSpaceWaitsForTheEnginesAnswer() {
+        val late = LateWork()
+        val logic = InputLogic(editor, engine, { null }, late) { strip = it }.also { editor.logic = it }
+        editor.opened()
+        logic.start(prose, 0, 0)
+        late.finish()
+        val before = strip
+        for (c in "teh") logic.onText(c.toString(), 1f, 2f, false)
+        // Nothing has come back from the engine yet: the strip is as it was.
+        assertEquals(before, strip)
+        assertEquals(3, late.size)
+        logic.onSpace()
+        assertEquals("the ", editor.toString())
+    }
+
+    @Test
+    fun anAnswerForFewerLettersIsNotShown() {
+        val late = LateWork()
+        val logic = InputLogic(editor, engine, { null }, late) { strip = it }.also { editor.logic = it }
+        editor.opened()
+        logic.start(prose, 0, 0)
+        late.finish()
+        val before = strip
+        logic.onText("t", 1f, 2f, false)
+        logic.onText("e", 1f, 2f, false)
+        // The answer for "t" comes when "te" is typed: it is not shown.
+        late.answer()
+        assertEquals(before, strip)
+        late.answer()
+        assertTrue(strip != before)
+        assertTrue(strip.slots.filterNotNull().none { it.role == Slot.Role.PREDICTION })
+    }
+
+    @Test
+    fun aLateAnswerDoesNotComeBackAfterTheWord() {
+        val late = LateWork()
+        val logic = InputLogic(editor, engine, { null }, late) { strip = it }.also { editor.logic = it }
+        editor.opened()
+        logic.start(prose.copy(compose = true), 0, 0)
+        late.finish()
+        logic.onText("h", 1f, 2f, false)
+        logic.onText(".", 1f, 2f, false)
+        val after = strip
+        late.finish()
+        assertEquals("h.", editor.toString())
+        assertEquals(after, strip)
+    }
+
+    @Test
+    fun typingDoesNotWaitForTheField() {
+        start()
+        type("how are you there. ")
+        pick(strip.slots.firstOrNull { it != null })
+        type("and then, ")
+        // Once before the cursor and once after it, for the whole text.
+        assertEquals(2, editor.reads)
+        assertEquals(0, editor.asked)
+    }
+
+    @Test
+    fun aFieldThatGaveItsTextIsNotAskedAtAll() {
+        editor.text.append("Hello ")
+        editor.cursor = 6
+        editor.opened()
+        logic.start(prose, 6, 6, "Hello ", "")
+        type("how are you ")
+        assertEquals("Hello how are you ", editor.toString())
+        assertEquals(0, editor.reads)
+    }
+
+    @Test
+    fun afterATapTheFieldIsReadAgain() {
+        start()
+        type("hello world ")
+        val before = editor.reads
+        editor.tap(5)
+        type("s")
+        assertEquals("hellos world ", editor.toString())
+        assertTrue(editor.reads > before)
+    }
+
+    @Test
+    fun aFieldThatReportsInTimeIsNeverAsked() {
+        start()
+        type("how are you")
+        backspace()
+        backspace()
+        type("ou")
+        logic.onEnter(isAction = false)
+        editor.newline()
+        editor.deliver()
+        type("there ")
+        assertEquals("how are you\nthere ", editor.toString())
+        assertEquals(0, editor.asked)
+    }
+
+    @Test
+    fun aFieldThatReportsOnlyItsCursorKeepsTheWord() {
+        editor.cursorOnly = true
+        start()
+        type("how")
+        assertTrue(logic.isComposing)
+        type(" are")
+        assertTrue(logic.isComposing)
+        type(" ")
+        assertEquals("how are ", editor.toString())
+    }
+
+    @Test
+    fun aTapWhereTheCursorJustWasIsStillATap() {
+        start()
+        type("hello world ")
+        editor.tap(5)
+        type("x")
+        assertEquals("hellox world ", editor.toString())
+    }
+
+    @Test
+    fun aTapDuringLateReportsIsSeen() {
+        start()
+        type("hello ")
+        logic.onText("w", null, null, false)
+        logic.onText("o", null, null, false)
+        val late = editor.takeReports()
+        // The user taps after "hello" before the field has reported "wo".
+        editor.deliver(late)
+        editor.tap(5)
+        type("s")
+        assertEquals("hellos wo", editor.toString())
+    }
+
+    @Test
+    fun aTapRightBehindTheLastWordIsATap() {
+        start()
+        type("hello world ")
+        editor.tap(11)
+        type("s")
+        assertEquals("hello worlds ", editor.toString())
     }
 
     @Test
@@ -994,6 +1531,140 @@ class InputLogicTest {
         assertEquals("hi, ", editor.toString())
         type("wait...")
         assertEquals("hi, wait... ", editor.toString())
+    }
+
+    private val periods = spaced.copy(doubleSpace = true)
+
+    @Test
+    fun twoSpacesAfterAWordMakeAPeriod() {
+        start(periods)
+        type("hi")
+        logic.onSpace(1_000)
+        logic.onSpace(1_300)
+        editor.deliver()
+        assertEquals("hi. ", editor.toString())
+        type("ok")
+        assertEquals("hi. ok", editor.toString())
+    }
+
+    @Test
+    fun twoSpacesWithAPauseStayTwoSpaces() {
+        start(periods)
+        type("hi")
+        logic.onSpace(1_000)
+        logic.onSpace(3_000)
+        editor.deliver()
+        assertEquals("hi  ", editor.toString())
+    }
+
+    @Test
+    fun deleteGivesTheTwoSpacesBack() {
+        start(periods)
+        type("hi")
+        logic.onSpace(1_000)
+        logic.onSpace(1_200)
+        editor.deliver()
+        backspace()
+        assertEquals("hi  ", editor.toString())
+        backspace()
+        assertEquals("hi ", editor.toString())
+    }
+
+    @Test
+    fun deleteGivesTheSpacesBackOnlyRightAfterThePeriod() {
+        start(periods)
+        type("hi")
+        logic.onSpace(1_000)
+        logic.onSpace(1_200)
+        // A third space, then Delete twice: the period stays.
+        logic.onSpace(1_400)
+        editor.deliver()
+        assertEquals("hi.  ", editor.toString())
+        backspace()
+        backspace()
+        assertEquals("hi.", editor.toString())
+        // A letter typed and deleted again in between: the same.
+        editor.text.setLength(0)
+        editor.cursor = 0
+        start(periods)
+        type("hi")
+        logic.onSpace(1_000)
+        logic.onSpace(1_200)
+        type("a")
+        backspace()
+        backspace()
+        assertEquals("hi.", editor.toString())
+    }
+
+    @Test
+    fun twoWordsRunTogetherGetTheirSpaceAndDeleteTakesItBack() {
+        start()
+        type("inthe")
+        // The strip offers the two words where the correction goes.
+        assertTrue("$strip", words().contains("in the"))
+        type(" ")
+        assertEquals("in the ", editor.toString())
+        // Two words are learned as two, the second after the first.
+        assertEquals(listOf("in" to WordContext(null, true), "the" to WordContext("in", false)), engine.learned)
+        backspace()
+        assertEquals("inthe ", editor.toString())
+        assertEquals(listOf("inthe"), engine.kept)
+    }
+
+    @Test
+    fun theWordAfterTwoRunTogetherFollowsTheSecond() {
+        start()
+        type("inthe how ")
+        assertEquals("in the how ", editor.toString())
+        assertEquals(WordContext("the", false), engine.learned.last().second)
+    }
+
+    @Test
+    fun aDigitBehindLettersKeepsThemAsTyped() {
+        start(prose)
+        type("teh")
+        logic.onText("3", null, null, autoShifted = false)
+        editor.deliver()
+        assertEquals("teh3", editor.toString())
+        // A space still corrects.
+        editor.text.setLength(0)
+        editor.cursor = 0
+        start(prose)
+        type("teh")
+        logic.onSpace()
+        editor.deliver()
+        assertEquals("the ", editor.toString())
+    }
+
+    @Test
+    fun aPickedWordThenTwoSpacesMakeAPeriod() {
+        start(periods)
+        type("hel")
+        pick(strip.slots.first { it?.text == "hello" })
+        assertEquals("hello ", editor.toString())
+        // The first tap adds no second space, the next one makes the period.
+        logic.onSpace(1_000)
+        logic.onSpace(1_250)
+        editor.deliver()
+        assertEquals("hello. ", editor.toString())
+    }
+
+    @Test
+    fun noSecondPeriodAndNoneWithoutTheSetting() {
+        start(periods)
+        type("hi.")
+        logic.onSpace(1_000)
+        logic.onSpace(1_200)
+        editor.deliver()
+        assertEquals("hi.  ", editor.toString())
+        editor.text.setLength(0)
+        editor.cursor = 0
+        start(spaced)
+        type("hi")
+        logic.onSpace(1_000)
+        logic.onSpace(1_200)
+        editor.deliver()
+        assertEquals("hi  ", editor.toString())
     }
 
     @Test

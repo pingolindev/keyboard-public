@@ -11,7 +11,7 @@ at an early stage.
 - A text editing panel, and terminal keys for ssh
 - Clipboard history
 - Password manager suggestions (Android 11 and later)
-- Colors and keyboard height
+- Colors, keyboard height and a number row
 - Export and import of settings, learned words and pinned clips
 
 English (US) is built in. Other languages and voice models are files you get

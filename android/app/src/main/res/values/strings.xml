@@ -16,6 +16,12 @@
     <string name="setting_suggestions">Show suggestions</string>
     <string name="setting_autocorrect">Autocorrect</string>
     <string name="setting_auto_space">Space after punctuation</string>
+    <string name="setting_double_space">Double space for a period</string>
+    <string name="setting_number_row">Number row</string>
+    <string name="setting_key_popup">Popup on key press</string>
+    <string name="setting_vibrate">Vibrate on key press</string>
+    <string name="setting_vibrate_hint">When touch vibration is on in the phone\'s settings.</string>
+    <string name="setting_sound">Sound on key press</string>
     <string name="setting_glide">Glide typing</string>
     <string name="setting_suggest_emoji">Suggest emoji</string>
 

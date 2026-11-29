@@ -66,6 +66,12 @@
             android:minHeight="48dp"
             android:text="@string/setting_auto_space" />
         <Switch
+            android:id="@+id/double_space"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/setting_double_space" />
+        <Switch
             android:id="@+id/suggest_emoji"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -109,6 +115,30 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:minHeight="48dp" />
+        <Switch
+            android:id="@+id/number_row"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/setting_number_row" />
+        <Switch
+            android:id="@+id/key_popup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/setting_key_popup" />
+        <Switch
+            android:id="@+id/vibrate"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/setting_vibrate" />
+        <Switch
+            android:id="@+id/sound"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/setting_sound" />
 
         <TextView
             android:id="@+id/languages_title"

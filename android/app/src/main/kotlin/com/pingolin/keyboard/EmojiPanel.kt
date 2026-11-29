@@ -12,7 +12,6 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -359,7 +358,7 @@ class EmojiPanel(
                 MotionEvent.ACTION_DOWN -> {
                     repeated = false
                     v.isPressed = true
-                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    KeyFeedback.tap(v)
                     v.postDelayed(this, KeyRepeat.DELAY_MS)
                 }
                 MotionEvent.ACTION_UP -> {

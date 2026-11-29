@@ -1,0 +1,6 @@
+Typing no longer waits for the app after every key, and letters no longer land in the wrong place in slow apps.
+Hold a top-row key for its digit, or turn on the number row in settings.
+The key you press shows above your finger. Two spaces make a period. Slide on Space to move the cursor.
+A glide shows its word as you draw it.
+Autocorrect adds apostrophes ("hes" to "he's") and puts back a missed space ("inthe" to "in the").
+Settings for vibration and sound. Lower keys with the phone on its side.

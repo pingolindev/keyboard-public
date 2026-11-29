@@ -38,21 +38,40 @@ struct KeyShape {
     h: f32,
 }
 
-/// The letter keys of a layout, tied to one dictionary's alphabet.
+/// The letter keys of a layout, tied to one dictionary's alphabet, and the
+/// space bar where the app gave it (a key whose text is one space).
 #[derive(Debug, Clone, Default)]
 pub struct Geometry {
     keys: Vec<KeyShape>,
+    space: Option<KeyShape>,
 }
 
 impl Geometry {
     /// Keeps the keys that type one letter and have a usable size.
     pub fn new(keys: &[KeyCenter], dictionary: &Dictionary) -> Self {
+        let usable = |k: &&KeyCenter| {
+            k.x.is_finite()
+                && k.y.is_finite()
+                && k.width.is_finite()
+                && k.height.is_finite()
+                && k.width > 0.0
+                && k.height > 0.0
+        };
+        let space = keys
+            .iter()
+            .filter(usable)
+            .find(|k| k.text == " ")
+            .map(|k| KeyShape {
+                letter: ' ',
+                label: None,
+                x: k.x,
+                y: k.y,
+                w: k.width,
+                h: k.height,
+            });
         let keys = keys
             .iter()
-            .filter(|k| {
-                k.x.is_finite() && k.y.is_finite() && k.width.is_finite() && k.height.is_finite()
-            })
-            .filter(|k| k.width > 0.0 && k.height > 0.0)
+            .filter(usable)
             .filter_map(|k| match key_of(&k.text).as_slice() {
                 [letter] if is_key_char(*letter) => Some(KeyShape {
                     letter: *letter,
@@ -65,7 +84,35 @@ impl Geometry {
                 _ => None,
             })
             .collect();
-        Geometry { keys }
+        Geometry { keys, space }
+    }
+
+    /// How unlikely a tap that typed the letter `typed` is to have been meant
+    /// for the space bar: by how much farther the bar is from the tap than
+    /// the typed key, as for any other key. The bar is several keys wide, so
+    /// its distance is to the nearest point of its middle line. `None` for a
+    /// key far from the bar, and where the app gave no space bar or the tap
+    /// has no position.
+    pub fn space_cost(&self, typed: char, position: Option<Point>, params: &Params) -> Option<f32> {
+        let space = self.space.as_ref()?;
+        let p = position.filter(|p| p.x.is_finite() && p.y.is_finite())?;
+        let two_s2 = 2.0 * params.spatial_sigma * params.spatial_sigma;
+        let (key, base) = self
+            .keys
+            .iter()
+            .filter(|k| k.letter == typed)
+            .map(|k| {
+                let dx = (p.x - k.x) / k.w;
+                let dy = (p.y - k.y) / k.h;
+                (k, (dx * dx + dy * dy) / two_s2)
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let half = (space.w - key.w).max(0.0) / 2.0;
+        let dx = ((p.x - space.x).abs() - half).max(0.0) / key.w;
+        let dy = (p.y - space.y) / space.h;
+        // A key far from the bar was not meant for it.
+        let cost = ((dx * dx + dy * dy) / two_s2 - base).max(0.0);
+        (cost < params.sub_far).then_some(cost)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -274,5 +321,46 @@ mod tests {
             height: 1.0,
         });
         assert_eq!(Geometry::new(&k, &d).keys.len(), 3);
+    }
+
+    #[test]
+    fn a_tap_near_the_space_bar_may_have_been_meant_for_it() {
+        let d = Dictionary::from_bytes(&small()).unwrap();
+        let mut all = keys();
+        // The bar under the three keys, as wide as all of them.
+        all.push(KeyCenter {
+            text: " ".into(),
+            x: 150.0,
+            y: 225.0,
+            width: 300.0,
+            height: 150.0,
+        });
+        let g = Geometry::new(&all, &d);
+        let p = Params::default();
+        let cost = |x: f32, y: f32| g.space_cost('h', Some(Point { x, y }), &p);
+        // On the key's center the bar is one key away: as unlikely as the next key.
+        let center = cost(150.0, 75.0).unwrap();
+        assert!((center - 1.0 / (2.0 * p.spatial_sigma * p.spatial_sigma)).abs() < 1e-3);
+        // Lower on the key it gets likelier; on the border it is as likely as the key.
+        let low = cost(150.0, 130.0).unwrap();
+        assert!(low < center && low > 0.0, "{low} {center}");
+        assert_eq!(cost(150.0, 150.0), Some(0.0));
+        // The bar is wide: no farther from a key at its end.
+        let edge = g
+            .space_cost('t', Some(Point { x: 50.0, y: 75.0 }), &p)
+            .unwrap();
+        assert!((edge - center).abs() < 1e-3);
+        // No bar, no position, or a letter no key types: not known.
+        assert_eq!(
+            Geometry::new(&keys(), &d).space_cost('h', Some(Point { x: 150.0, y: 75.0 }), &p),
+            None
+        );
+        assert_eq!(g.space_cost('h', None, &p), None);
+        assert_eq!(
+            g.space_cost('z', Some(Point { x: 150.0, y: 75.0 }), &p),
+            None
+        );
+        // The bar is not a letter key.
+        assert_eq!(g.coverage(&d), Geometry::new(&keys(), &d).coverage(&d));
     }
 }

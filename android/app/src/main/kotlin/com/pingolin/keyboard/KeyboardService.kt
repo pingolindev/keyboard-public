@@ -13,6 +13,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.os.UserManager
+import android.text.InputType
+import android.text.TextUtils
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
@@ -32,6 +34,7 @@ import com.pingolin.keyboard.engine.KeyAction
 import com.pingolin.keyboard.engine.ModifierKey
 import com.pingolin.keyboard.engine.builtinLayoutFor
 import com.pingolin.keyboard.engine.hasLatinLetters
+import com.pingolin.keyboard.engine.withNumberRow
 import com.pingolin.keyboard.engine.initialLayoutId
 import com.pingolin.keyboard.engine.terminalRows
 import java.util.Locale
@@ -82,6 +85,9 @@ class KeyboardService : InputMethodService() {
 
     /** Select is on in the editing panel: moving keys extend the selection. */
     private var selecting = false
+
+    /** The capitals after the last edit are not worked out yet: the field has to say what it did. */
+    private var capsPending = false
     private var layoutId = LETTERS
 
     /** What the field the keys last started on takes. */
@@ -97,7 +103,9 @@ class KeyboardService : InputMethodService() {
     /** Colors, height and automatic incognito follow the setup screen at once (it runs in this process). */
     private val styleChanged = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == KeyboardSettings.THEME || key == KeyboardSettings.HEIGHT) applyStyle()
-        if (key == KeyboardSettings.AUTO_INCOGNITO || key == KeyboardSettings.AUTO_SPACE) {
+        if (key == KeyboardSettings.VIBRATE || key == KeyboardSettings.SOUND || key == KeyboardSettings.KEY_POPUP) applyFeedback()
+        if (key == KeyboardSettings.NUMBER_ROW) showLayout(layoutId)
+        if (key == KeyboardSettings.AUTO_INCOGNITO || key == KeyboardSettings.AUTO_SPACE || key == KeyboardSettings.DOUBLE_SPACE) {
             currentInputEditorInfo?.let { logic.updatePolicy(policyFor(it, isUnlocked())) }
             updateStrip()
         }
@@ -107,6 +115,7 @@ class KeyboardService : InputMethodService() {
         super.onCreate()
         settings = KeyboardSettings(this)
         settings.listen(styleChanged)
+        applyFeedback()
         clipboard = ClipboardStore.get(this)
         getSystemService(ClipboardManager::class.java)?.addPrimaryClipChangedListener(clipChanged)
         languages = Languages.get(this)
@@ -114,7 +123,7 @@ class KeyboardService : InputMethodService() {
         emojiStore = EmojiStore.get(this)
         engine = Engine(this)
         val field = ConnectionTextField({ currentInputConnection }) { sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL) }
-        logic = InputLogic(field, engine, ::emojiFor) { strip?.show(it) }
+        logic = InputLogic(field, engine, ::emojiFor, engine.work) { strip?.show(it) }
     }
 
     override fun onDestroy() {
@@ -126,7 +135,7 @@ class KeyboardService : InputMethodService() {
     }
 
     override fun onCreateInputView(): View {
-        val keys = KeyboardView(this, ::onKey, engine::setKeys, ::nextLanguage, ::onGlide, ::deleteWord)
+        val keys = KeyboardView(this, ::onKey, engine::setKeys, ::nextLanguage, ::onGlide, ::onGlideMove, logic::onGlideCancel, ::deleteWord)
         val suggestions = SuggestionStripView(this, ::onPick, ::onTool)
         val passwords = AutofillBar(this, chipHeight())
         // A password manager's chips cover the words, not the tools button.
@@ -171,6 +180,7 @@ class KeyboardService : InputMethodService() {
             padForBars(v, insets)
             insets
         }
+        keys.above = stripHeight()
         keyboard = keys
         strip = suggestions
         autofill = passwords
@@ -183,6 +193,15 @@ class KeyboardService : InputMethodService() {
         applyStyle()
         showLayout(layoutId)
         return container
+    }
+
+    /** What a key press feels and sounds like, and whether its letter shows above it. */
+    private fun applyFeedback() {
+        KeyFeedback.vibrate = settings.vibrate
+        KeyFeedback.sound = settings.sound
+        // A password's letters are not shown larger than the keys.
+        val password = currentInputEditorInfo?.let { FieldPolicy.isPassword(it.inputType) } ?: false
+        keyboard?.popupEnabled = settings.keyPopup && !password
     }
 
     /** The user's colors and keyboard height. */
@@ -279,8 +298,17 @@ class KeyboardService : InputMethodService() {
         }
         fieldKind = kind
         val policy = policyFor(info, unlocked)
-        logic.start(policy, info.initialSelStart, info.initialSelEnd)
+        // Android 11 and later: the text around the cursor comes with the field, so it is not asked for.
+        val around = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        logic.start(
+            policy,
+            info.initialSelStart,
+            info.initialSelEnd,
+            if (around) info.getInitialTextBeforeCursor(TextCache.KEEP, 0) else null,
+            if (around) info.getInitialTextAfterCursor(TextCache.AFTER, 0) else null,
+        )
         keyboard?.setGlideEnabled(settings.glideTyping && policy.compose)
+        applyFeedback()
         strip?.closeTools()
         updateStrip()
         updateAutoCaps()
@@ -311,7 +339,8 @@ class KeyboardService : InputMethodService() {
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         logic.onSelectionUpdate(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        updateAutoCaps()
+        // The keyboard's own edits had their capitals when they were made.
+        if (logic.takeMoved()) updateAutoCaps()
     }
 
     private fun isUnlocked(): Boolean = getSystemService(UserManager::class.java)?.isUserUnlocked ?: false
@@ -353,6 +382,7 @@ class KeyboardService : InputMethodService() {
             compose = compose,
             autocorrect = compose && settings.autocorrect && FieldPolicy.mayAutocorrect(info.inputType),
             autoSpace = compose && settings.autoSpace && FieldPolicy.mayAutoSpace(info.inputType),
+            doubleSpace = compose && settings.doubleSpace && FieldPolicy.mayAutoSpace(info.inputType),
             personal = personal,
             learn = personal && settings.learnWords && FieldPolicy.mayLearnWords(info.inputType),
             attaching = if (locale().language == "fr") ".," else ".,!?:;",
@@ -503,6 +533,8 @@ class KeyboardService : InputMethodService() {
         val modifiers = (if (ctrl.isOn) KeyCodes.CTRL else 0) or (if (alt.isOn) KeyCodes.ALT else 0)
         when (action) {
             is KeyAction.Text -> {
+                // A slow app has not reported Enter yet: its capital is worked out now.
+                if (capsPending) updateAutoCaps()
                 val text = if (shift.state == ShiftState.OFF) action.text else upperCase(action.text, locale())
                 val key = if (modifiers != 0) KeyCodes.of(text) else null
                 // The single shift ends before the edit: a field in this process
@@ -513,12 +545,28 @@ class KeyboardService : InputMethodService() {
                     sendKey(key.first, modifiers or (if (key.second) KeyCodes.SHIFT else 0))
                 } else {
                     logic.onText(text, touch?.x, touch?.y, autoShifted = autoShifted)
+                    capsAfterEdit()
                 }
             }
             KeyAction.Shift -> shift.onShiftTap(SystemClock.uptimeMillis())
-            KeyAction.Backspace -> if (modifiers != 0) sendKey(KeyEvent.KEYCODE_DEL, modifiers) else logic.onBackspace()
-            KeyAction.Space -> if (modifiers != 0) sendKey(KeyEvent.KEYCODE_SPACE, modifiers) else logic.onSpace()
-            KeyAction.Enter -> if (modifiers != 0) sendKey(KeyEvent.KEYCODE_ENTER, modifiers) else enter()
+            KeyAction.Backspace -> if (modifiers != 0) {
+                sendKey(KeyEvent.KEYCODE_DEL, modifiers)
+            } else {
+                logic.onBackspace()
+                capsAfterEdit()
+            }
+            KeyAction.Space -> if (modifiers != 0) {
+                sendKey(KeyEvent.KEYCODE_SPACE, modifiers)
+            } else {
+                logic.onSpace(SystemClock.uptimeMillis())
+                capsAfterEdit()
+            }
+            KeyAction.Enter -> if (modifiers != 0) {
+                sendKey(KeyEvent.KEYCODE_ENTER, modifiers)
+            } else {
+                enter()
+                capsPending = true
+            }
             is KeyAction.SwitchLayout -> showLayout(action.layoutId)
             is KeyAction.Edit -> edit(action.command, modifiers)
             is KeyAction.Modifier -> {
@@ -527,8 +575,9 @@ class KeyboardService : InputMethodService() {
             }
             KeyAction.Emoji -> showEmoji()
         }
-        // Automatic capitals follow in onUpdateSelection, once the field has
-        // the edit. Not here: that would undo a Shift tap that cancels them.
+        // Automatic capitals follow each edit above, and the field's reports
+        // in onUpdateSelection. Not every key: that would undo a Shift tap
+        // that cancels them.
         showShift()
     }
 
@@ -536,10 +585,16 @@ class KeyboardService : InputMethodService() {
         if (searching) return onSearchGlide(points)
         strip?.closeTools()
         autofill?.hide()
+        if (capsPending) updateAutoCaps()
         val state = shift.state
         shift.onTyped()
         logic.onGlide(points, state)
-        showShift()
+        capsAfterEdit()
+    }
+
+    /** The strip shows what a glide gives so far. The emoji search shows its own results. */
+    private fun onGlideMove(points: List<GlidePoint>) {
+        if (!searching) logic.onGlideMove(points, shift.state)
     }
 
     private fun enter() {
@@ -572,6 +627,7 @@ class KeyboardService : InputMethodService() {
     private fun onPick(slot: Slot) {
         logic.onPick(slot)
         if (slot.role == Slot.Role.EMOJI) emojiUsed(slot.text)
+        capsAfterEdit()
     }
 
     /** The emoji the strip offers for a typed word, in the skin tone last picked for it. */
@@ -736,6 +792,8 @@ class KeyboardService : InputMethodService() {
     private fun contextAction(id: Int, endSelect: Boolean) {
         logic.finishWord()
         currentInputConnection?.performContextMenuAction(id)
+        // Cut and Paste change the text: the field reports what came of it.
+        logic.keySent()
         if (endSelect && selecting) {
             selecting = false
             currentInputConnection?.clearMetaKeyStates(KeyEvent.META_SHIFT_ON)
@@ -764,6 +822,7 @@ class KeyboardService : InputMethodService() {
             alt.used()
             showKeyStates()
         }
+        logic.keySent()
     }
 
     private fun keyEvent(action: Int, code: Int, meta: Int): KeyEvent {
@@ -807,7 +866,9 @@ class KeyboardService : InputMethodService() {
         val rawKeys = currentInputEditorInfo?.let { FieldPolicy.takesRawKeys(it.inputType) } ?: false
         keyboard?.holdDeletesWords = !rawKeys
         val terminal = id != EDITING && !searching && settings.terminalKeys(currentInputEditorInfo?.packageName)
-        val layout = if (terminal) base.copy(rows = terminalRows() + base.rows) else base
+        // The digits go above the letters, where the user wants them; the emoji search has no use for them.
+        val lettered = if (id == LETTERS && !searching && settings.numberRow) withNumberRow(base) else base
+        val layout = if (terminal) lettered.copy(rows = terminalRows() + lettered.rows) else lettered
         val label = if (active.size > 1) language?.name.orEmpty() else ""
         keyboard?.show(layout, shownShift(), locale(), label)
         showKeyStates()
@@ -821,10 +882,38 @@ class KeyboardService : InputMethodService() {
     }
 
     private fun updateAutoCaps() {
-        val info = currentInputEditorInfo
-        val connection = currentInputConnection
-        if (info != null && connection != null) shift.onAutoCaps(connection.getCursorCapsMode(info.inputType) != 0)
+        capsPending = false
+        currentInputEditorInfo?.let { shift.onAutoCaps(startsWithCapital(it)) }
         showShift()
+    }
+
+    /**
+     * After an edit of the keyboard's own: the capitals follow at once where
+     * the text is known. After Enter or a Delete key press the field knows
+     * what happened: they follow with its report, or before the next letter.
+     */
+    private fun capsAfterEdit() {
+        if (logic.knowsTextBefore()) {
+            updateAutoCaps()
+        } else {
+            capsPending = true
+            showShift()
+        }
+    }
+
+    /**
+     * Whether the next letter starts with a capital by the field's rules
+     * (sentences, words, all capitals). Worked out from the text before the
+     * cursor as fields do themselves, so that typing does not wait for the app.
+     */
+    private fun startsWithCapital(info: EditorInfo): Boolean {
+        if ((info.inputType and InputType.TYPE_MASK_CLASS) != InputType.TYPE_CLASS_TEXT) return false
+        val modes = info.inputType and CAPS_MODES
+        if (modes == 0) return false
+        val before = logic.textBefore(TextCache.KEEP)
+        // A field that does not give its text is asked.
+            ?: return currentInputConnection?.let { it.getCursorCapsMode(modes) != 0 } ?: false
+        return TextUtils.getCapsMode(before, before.length, modes) != 0
     }
 
     private fun padForBars(view: View, insets: WindowInsets) {
@@ -861,6 +950,11 @@ class KeyboardService : InputMethodService() {
 
         /** The strip's height (SuggestionStripView), and a password manager's chip in it. */
         const val STRIP_DP = 44
+
+        /** What a field can ask capitals for: every letter, each word, each sentence. */
+        const val CAPS_MODES = InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or
+            InputType.TYPE_TEXT_FLAG_CAP_WORDS or
+            InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
         const val CHIP_DP = 36
         const val LETTERS = LayoutIds.LETTERS
         const val EDITING = LayoutIds.EDITING

@@ -73,22 +73,27 @@ class SetupActivity : Activity() {
         val autocorrect = findViewById<Switch>(R.id.autocorrect)
         // Like autocorrect, these work with suggestions on.
         val autoSpace = findViewById<Switch>(R.id.auto_space)
+        val doubleSpace = findViewById<Switch>(R.id.double_space)
         val suggestEmoji = findViewById<Switch>(R.id.suggest_emoji)
         suggestions.isChecked = settings.suggestions
         autocorrect.isChecked = settings.autocorrect
         autocorrect.isEnabled = settings.suggestions
         autoSpace.isChecked = settings.autoSpace
         autoSpace.isEnabled = settings.suggestions
+        doubleSpace.isChecked = settings.doubleSpace
+        doubleSpace.isEnabled = settings.suggestions
         suggestEmoji.isChecked = settings.suggestEmoji
         suggestEmoji.isEnabled = settings.suggestions
         suggestions.setOnCheckedChangeListener { _, on ->
             settings.suggestions = on
             autocorrect.isEnabled = on
             autoSpace.isEnabled = on
+            doubleSpace.isEnabled = on
             suggestEmoji.isEnabled = on
         }
         autocorrect.setOnCheckedChangeListener { _, on -> settings.autocorrect = on }
         autoSpace.setOnCheckedChangeListener { _, on -> settings.autoSpace = on }
+        doubleSpace.setOnCheckedChangeListener { _, on -> settings.doubleSpace = on }
         suggestEmoji.setOnCheckedChangeListener { _, on -> settings.suggestEmoji = on }
         findViewById<Switch>(R.id.glide).run {
             isChecked = settings.glideTyping
@@ -227,6 +232,23 @@ class SetupActivity : Activity() {
 
             override fun onStopTrackingTouch(bar: SeekBar) = Unit
         })
+        findViewById<Switch>(R.id.number_row).run {
+            isChecked = settings.numberRow
+            setOnCheckedChangeListener { _, on -> settings.numberRow = on }
+        }
+        findViewById<Switch>(R.id.key_popup).run {
+            isChecked = settings.keyPopup
+            setOnCheckedChangeListener { _, on -> settings.keyPopup = on }
+        }
+        findViewById<Switch>(R.id.vibrate).run {
+            text = withHint(getString(R.string.setting_vibrate), getString(R.string.setting_vibrate_hint))
+            isChecked = settings.vibrate
+            setOnCheckedChangeListener { _, on -> settings.vibrate = on }
+        }
+        findViewById<Switch>(R.id.sound).run {
+            isChecked = settings.sound
+            setOnCheckedChangeListener { _, on -> settings.sound = on }
+        }
     }
 
     private fun setUpVoice() {
