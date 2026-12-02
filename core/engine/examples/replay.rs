@@ -6,7 +6,7 @@
 //! ```text
 //! cargo run --release --example replay -- <dictionary-dir> [--words N] [--sigma S]
 //!     [--seed X] [--kss] [--sentences <tatoeba.tsv>] [--spaces <tatoeba.tsv>] [--glide]
-//!     [--set param=value]...
+//!     [--languages <dir>,<dir>...] [--set param=value]...
 //! ```
 //!
 //! Every tenth word with frequency 1 to 90 is held out of the dictionary, to
@@ -20,7 +20,10 @@
 //! word reaches the strip, keystroke savings, and decoder latency.
 //!
 //! `--sentences` types held-out sentences word by word, with the word before
-//! as context. `--spaces` types their neighboring words without the space
+//! as context and the words before for the language being typed. With
+//! `--languages`, those dictionaries are on, the current language first (the
+//! one typed, `<dictionary-dir>`, among them): typing German with English as
+//! the current language is `de --languages en-US,de`. `--spaces` types their neighboring words without the space
 //! between them, and with a letter of the bottom row hit in its place, and
 //! counts the held-out words that get cut in two.
 
@@ -124,7 +127,7 @@ impl Tally {
     }
 }
 
-const USAGE: &str = "usage: replay <dictionary-dir> [--words N] [--sigma S] [--seed X] [--kss] [--sentences <tsv>] [--spaces <tsv>] [--glide] [--set param=value]...";
+const USAGE: &str = "usage: replay <dictionary-dir> [--words N] [--sigma S] [--seed X] [--kss] [--sentences <tsv>] [--spaces <tsv>] [--glide] [--languages <dir>,<dir>...] [--set param=value]...";
 
 fn set_param(p: &mut Params, name: &str, v: f32) {
     let slot = match name {
@@ -142,6 +145,9 @@ fn set_param(p: &mut Params, name: &str, v: f32) {
         "missed_space" => &mut p.missed_space,
         "split_margin" => &mut p.split_margin,
         "space_slip_max" => &mut p.space_slip_max,
+        "language_margin" => &mut p.language_margin,
+        "language_evidence" => &mut p.language_evidence,
+        "language_variant" => &mut p.language_variant,
         "max_cost" => &mut p.max_cost,
         "glide_pass" => &mut p.glide.pass_radius,
         "glide_end" => &mut p.glide.end_radius,
@@ -169,6 +175,7 @@ fn main() {
     let mut kss = false;
     let mut sentences: Option<String> = None;
     let mut spaces: Option<String> = None;
+    let mut languages: Vec<String> = Vec::new();
     let mut glide = false;
     let mut params = Params::default();
     let mut rest = args[1..].iter();
@@ -181,6 +188,7 @@ fn main() {
             "--kss" => kss = true,
             "--sentences" => sentences = Some(value()),
             "--spaces" => spaces = Some(value()),
+            "--languages" => languages = value().split(',').map(str::to_owned).collect(),
             "--glide" => glide = true,
             "--set" => {
                 let v = value();
@@ -200,7 +208,7 @@ fn main() {
     .expect("word list");
 
     if let Some(path) = sentences {
-        sentence_replay(&list, &params, &path, count, sigma, seed);
+        sentence_replay(&list, &params, &path, count, sigma, seed, &dir, &languages);
         return;
     }
     let typeable = |w: &str| key_of(w).iter().all(|c| c.is_ascii_lowercase());
@@ -291,6 +299,7 @@ fn main() {
         previous_word: None,
         max_results: 5,
         personal: true,
+        recent_words: Vec::new(),
     };
     let mut latencies: Vec<f64> = Vec::new();
     let mut timed = |taps: Vec<Tap>, sentence_start: bool| {
@@ -513,6 +522,7 @@ fn sentence_words(sentence: &str) -> Vec<(String, bool)> {
 /// `dictc import-pairs` leaves out) word by word: predictions before each
 /// word, noisy typing with the previous word as context, and keystrokes when
 /// picking from the strip.
+#[allow(clippy::too_many_arguments)]
 fn sentence_replay(
     list: &WordList,
     params: &Params,
@@ -520,9 +530,29 @@ fn sentence_replay(
     count: usize,
     sigma: f64,
     seed: u64,
+    dir: &str,
+    languages: &[String],
 ) {
-    let bytes = build(list).expect("build");
-    let suggester = Suggester::with_params(Dictionary::new(bytes).expect("load"), params.clone());
+    let typed = Dictionary::new(build(list).expect("build")).expect("load");
+    let suggester = Suggester::with_params(typed.clone(), params.clone());
+    if !languages.is_empty() {
+        let load = |other: &str| {
+            if std::path::Path::new(other) == std::path::Path::new(dir) {
+                return typed.clone();
+            }
+            let read =
+                |name: &str| std::fs::read_to_string(format!("{other}/{name}")).unwrap_or_default();
+            let list = WordList::parse(
+                &read("words.tsv"),
+                &read("corrections.tsv"),
+                &read("metadata.tsv"),
+            )
+            .and_then(|l| l.with_pairs(&read("pairs.tsv")))
+            .expect("word list");
+            Dictionary::new(build(&list).expect("build")).expect("load")
+        };
+        suggester.set_dictionaries(languages.iter().map(|l| load(l)).collect());
+    }
     let row_height = 1.3f32;
     let keys = layout_keys(row_height);
     suggester.set_keys(keys.iter().map(|k| k.1.clone()).collect());
@@ -540,6 +570,8 @@ fn sentence_replay(
     let (mut keystrokes, mut saved) = (0usize, 0usize);
     let mut latencies: Vec<f64> = Vec::new();
     let mut words = 0usize;
+    // The words typed before, across sentences: the text before the cursor holds them.
+    let mut recent: Vec<String> = Vec::new();
     'sentences: for line in text.lines() {
         let mut fields = line.split('\t');
         let (Some(id), Some(_), Some(sentence)) = (fields.next(), fields.next(), fields.next())
@@ -571,6 +603,7 @@ fn sentence_replay(
                 previous_word: previous.clone(),
                 max_results: 5,
                 personal: true,
+                recent_words: recent.clone(),
             };
             let t = Instant::now();
             let predictions = suggester.predict(PredictOptions {
@@ -578,6 +611,7 @@ fn sentence_replay(
                 previous_word: previous.clone(),
                 max_results: 3,
                 personal: true,
+                recent_words: recent.clone(),
             });
             latencies.push(t.elapsed().as_secs_f64() * 1e3);
             let hit = predictions.iter().any(|c| c.text == word);
@@ -649,6 +683,10 @@ fn sentence_replay(
             }
             keystrokes += full;
             saved += full - cost;
+            recent.push(word.clone());
+            if recent.len() > 8 {
+                recent.remove(0);
+            }
             previous = Some(word);
             words += 1;
             if words >= count {
@@ -758,6 +796,7 @@ fn space_replay(
         previous_word: previous,
         max_results: 5,
         personal: true,
+        recent_words: Vec::new(),
     };
     let mut rng = Rng(seed | 1);
 
@@ -974,6 +1013,7 @@ fn glide_replay<'a>(
                 previous_word: None,
                 max_results: 5,
                 personal: false,
+                recent_words: Vec::new(),
             },
         );
         latencies.push(t.elapsed().as_secs_f64() * 1e3);

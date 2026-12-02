@@ -64,6 +64,9 @@ class InputLogic(
     private val keys = ArrayList<TypedKey>()
     private var sentenceStart = false
     private var context = WordContext.NONE
+
+    /** The words before the one being typed ([recentOf]): the engine reads the language being typed from them. */
+    private var recent: List<String> = emptyList()
     /** The engine's answer for the word being typed; null until it has come. */
     private var suggestions: WordSuggestions? = null
 
@@ -219,11 +222,13 @@ class InputLogic(
         resetSpaces()
         // What may follow the word before is not shown: the glide's words are.
         asked = null
-        val wordContext = contextOf(field.textBeforeCursor(CONTEXT) ?: "")
-        val words = suggester.glide(points, wordContext, policy.personal).map { cased(it, shift) }.distinct()
+        val text = field.textBeforeCursor(CONTEXT) ?: ""
+        val wordContext = contextOf(text)
+        val words = suggester.glide(points, wordContext, policy.personal, recentOf(text)).map { cased(it, shift) }.distinct()
         val word = words.firstOrNull() ?: return@type
         composeStart = cursor
         context = wordContext
+        recent = recentOf(text)
         sentenceStart = wordContext.sentenceStart
         composing.append(word)
         var i = 0
@@ -249,12 +254,14 @@ class InputLogic(
      */
     fun onGlideMove(points: List<GlidePoint>, shift: ShiftState) {
         if (!policy.compose || points.size < 2 || glideBusy) return
-        val wordContext = glideContext()
+        val text = glideText()
+        val wordContext = text?.let(::contextOf) ?: WordContext.NONE
+        val words = text?.let(::recentOf).orEmpty()
         val personal = policy.personal
         val question = Any()
         glideAsked = question
         glideBusy = true
-        work.run({ if (glideAsked === question) suggester.glide(points, wordContext, personal) else emptyList() }) { found ->
+        work.run({ if (glideAsked === question) suggester.glide(points, wordContext, personal, words) else emptyList() }) { found ->
             glideBusy = false
             val words = found.map { cased(it, shift) }.distinct()
             val word = words.firstOrNull()
@@ -276,9 +283,9 @@ class InputLogic(
      * What the word of a glide follows, as far as the keyboard knows the text
      * without asking: after a word the glide puts a space first.
      */
-    private fun glideContext(): WordContext {
-        val before = field.known(CONTEXT) ?: return WordContext.NONE
-        return contextOf(if (before.lastOrNull()?.let(::isWordChar) == true) "$before " else before)
+    private fun glideText(): String? {
+        val before = field.known(CONTEXT) ?: return null
+        return if (before.lastOrNull()?.let(::isWordChar) == true) "$before " else before
     }
 
     private fun cased(word: String, shift: ShiftState): String = when (shift) {
@@ -695,7 +702,9 @@ class InputLogic(
         val follows = followsPeriod()
         resetSpaces()
         composeStart = cursor
-        context = contextOf(field.textBeforeCursor(CONTEXT) ?: "")
+        val text = field.textBeforeCursor(CONTEXT) ?: ""
+        context = contextOf(text)
+        recent = recentOf(text)
         sentenceStart = autoShifted || context.sentenceStart
         afterPeriod = follows
         autoCapital = autoShifted
@@ -721,6 +730,7 @@ class InputLogic(
             i += n
         }
         context = contextOf(before.substring(0, before.length - word.length))
+        recent = recentOf(before.substring(0, before.length - word.length).takeLast(CONTEXT))
         sentenceStart = context.sentenceStart
         resumed = true
         expect()
@@ -870,9 +880,10 @@ class InputLogic(
         }
         predictionContext = wordContext
         val personal = policy.personal
+        val words = recentOf(before)
         val question = Any()
         asked = question
-        work.run({ if (asked === question) suggester.predict(wordContext, personal) else emptyList() }) { words ->
+        work.run({ if (asked === question) suggester.predict(wordContext, personal, words) else emptyList() }) { words ->
             if (asked === question) show(Strip.predictions(words))
         }
     }
@@ -889,11 +900,12 @@ class InputLogic(
         val first = !resumed
         val wordContext = WordContext(context.previous, sentenceStart)
         val personal = policy.personal
+        val words = recent
         val corrects = policy.autocorrect && !resumed && !inAddress(word)
         val question = Any()
         asked = question
         suggestions = null
-        work.run({ if (asked === question) suggester.suggest(taps, first, wordContext, personal) else null }) { result ->
+        work.run({ if (asked === question) suggester.suggest(taps, first, wordContext, personal, words) else null }) { result ->
             if (asked === question) {
                 suggestions = result
                 show(Strip.arrange(word, result, corrects, emojiFor))
@@ -945,6 +957,7 @@ class InputLogic(
         composeStart = UNKNOWN
         sentenceStart = false
         context = WordContext.NONE
+        recent = emptyList()
         resumed = false
         glided = false
         afterPeriod = false
@@ -1161,6 +1174,25 @@ class InputLogic(
                 break
             }
             return j
+        }
+
+        /** How many words before the one being typed go to the engine for the language. */
+        private const val RECENT = 8
+
+        /**
+         * The words of [before], the last one last, at most [RECENT]: the
+         * engine reads the language being typed from them. A word [before]
+         * may have cut off at its start is left out, and so is what is no
+         * word (a number, an address).
+         */
+        fun recentOf(before: String): List<String> {
+            val tokens = before.split(' ', '\n', '\t', '\u00A0').toMutableList()
+            if (before.length >= CONTEXT && tokens.isNotEmpty()) tokens.removeAt(0)
+            return tokens
+                .filterNot { Addresses.isAddress(it) }
+                .map { token -> token.trim { !isWordChar(it) } }
+                .filter { word -> word.isNotEmpty() && word.all { isWordChar(it) || isConnector(it) } }
+                .takeLast(RECENT)
         }
 
         /**

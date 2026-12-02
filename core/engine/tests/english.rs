@@ -103,6 +103,7 @@ fn options(previous: Option<&str>, sentence_start: bool) -> SuggestOptions {
         previous_word: previous.map(str::to_owned),
         max_results: 5,
         personal: true,
+        recent_words: Vec::new(),
     }
 }
 
@@ -317,6 +318,7 @@ fn glide(word: &str) -> Vec<String> {
                 previous_word: None,
                 max_results: 3,
                 personal: true,
+                recent_words: Vec::new(),
             },
         )
         .into_iter()

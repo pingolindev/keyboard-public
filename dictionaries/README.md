@@ -52,4 +52,7 @@ cargo run --release --example replay -- ../dictionaries/<tag> --spaces <tatoeba>
 
 `replay` measures autocorrect on simulated typing, predictions with
 `--sentences`, and spaces left out between words with `--spaces` (see
-`core/engine/examples/replay.rs`).
+`core/engine/examples/replay.rs`). With `--sentences`, `--languages` turns
+several dictionaries on, the current language first: German typed with
+English as the current language is
+`replay ../dictionaries/de --sentences <tatoeba>.tsv --languages ../dictionaries/en-US,../dictionaries/de`.

@@ -226,6 +226,10 @@ pub struct SuggestOptions {
     /// Use what the keyboard knows about the user: their words, their next
     /// words, the corrections they undid. False in incognito.
     pub personal: bool,
+    /// The words before this one in the text, the last one last: the
+    /// language they are in is the language being typed, when another
+    /// language is on and it is clearly not the current one.
+    pub recent_words: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -237,6 +241,8 @@ pub struct GlideOptions {
     pub max_results: u32,
     /// As in `SuggestOptions`.
     pub personal: bool,
+    /// As in `SuggestOptions`.
+    pub recent_words: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -248,6 +254,8 @@ pub struct PredictOptions {
     pub max_results: u32,
     /// As in `SuggestOptions`.
     pub personal: bool,
+    /// As in `SuggestOptions`.
+    pub recent_words: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -339,7 +347,8 @@ const QUICK_COMPILE_WORDS: usize = 2_000;
 struct State {
     keys: Vec<KeyCenter>,
     languages: Vec<Language>,
-    top_words: Vec<(String, f32)>,
+    /// Each language's most frequent words, for predictions with no context.
+    top_words: Vec<Vec<(String, f32)>>,
     user: Option<Arc<UserModel>>,
     user_cache: UserCache,
     rejections: Rejections,
@@ -389,17 +398,43 @@ impl State {
         };
     }
 
-    /// The dictionaries to search; the user's words only when `personal`.
-    fn sources(&self, personal: bool) -> Vec<Source<'_>> {
-        let mut out: Vec<Source<'_>> = self
-            .languages
+    /// The languages searched: the current one, and the others whose letters
+    /// the layout on screen has.
+    fn searched(&self) -> Vec<usize> {
+        (0..self.languages.len())
+            .filter(|&i| i == 0 || self.languages[i].searched)
+            .collect()
+    }
+
+    /// The language being typed, by the words before the cursor: an index
+    /// into `languages`.
+    fn typing(&self, recent: &[String]) -> usize {
+        let searched = self.searched();
+        if searched.len() < 2 || recent.is_empty() {
+            return 0;
+        }
+        let dictionaries: Vec<&dictionary::Dictionary> = searched
             .iter()
+            .map(|&i| &self.languages[i].dictionary.inner)
+            .collect();
+        searched[suggest::typing_language(&dictionaries, &self.params, recent)]
+    }
+
+    /// The dictionaries to search, the language being typed (`typing`) first;
+    /// the user's words only when `personal`.
+    fn sources(&self, personal: bool, typing: usize) -> Vec<Source<'_>> {
+        let mut order = self.searched();
+        order.retain(|&i| i != typing);
+        order.insert(0, typing);
+        let mut out: Vec<Source<'_>> = order
+            .into_iter()
+            .map(|i| &self.languages[i])
             .enumerate()
-            .filter(|(i, l)| *i == 0 || l.searched)
-            .map(|(i, l)| Source {
+            .map(|(n, l)| Source {
                 dictionary: &l.dictionary.inner,
                 geometry: &l.geometry,
-                bonus: if i == 0 { 0.0 } else { OTHER_LANGUAGE },
+                bonus: if n == 0 { 0.0 } else { OTHER_LANGUAGE },
+                user: false,
             })
             .collect();
         if let Some(d) = self.user_cache.dictionary.as_ref().filter(|_| personal) {
@@ -407,6 +442,7 @@ impl State {
                 dictionary: d,
                 geometry: &self.user_cache.geometry,
                 bonus: 0.0,
+                user: true,
             });
         }
         out
@@ -447,7 +483,7 @@ impl Suggester {
 
     /// A suggester with other costs and thresholds (tests and tuning).
     pub fn with_params(dictionary: Arc<Dictionary>, params: Params) -> Arc<Self> {
-        let top_words = dictionary.inner.top_words(TOP_WORDS);
+        let top_words = vec![dictionary.inner.top_words(TOP_WORDS)];
         let mut state = State {
             keys: Vec::new(),
             languages: Vec::new(),
@@ -489,9 +525,10 @@ impl Suggester {
     /// too when the layout on screen can type them, ranked a little lower.
     pub fn set_dictionaries(&self, dictionaries: Vec<Arc<Dictionary>>) {
         let mut state = self.state();
-        if let Some(first) = dictionaries.first() {
-            state.top_words = first.inner.top_words(TOP_WORDS);
-        }
+        state.top_words = dictionaries
+            .iter()
+            .map(|d| d.inner.top_words(TOP_WORDS))
+            .collect();
         state.languages = dictionaries
             .into_iter()
             .map(|d| state.language(d))
@@ -562,7 +599,8 @@ impl Suggester {
             block_offensive: options.block_offensive,
             max_results: options.max_results as usize,
         };
-        let sources = state.sources(options.personal);
+        let typing = state.typing(&options.recent_words);
+        let sources = state.sources(options.personal, typing);
         // Not again: corrections the user undid, in this session or kept in
         // their words (which also stops fixed corrections like "ill").
         let kept = |w: &str| {
@@ -595,7 +633,8 @@ impl Suggester {
             options.sentence_start,
             options.personal,
         );
-        let sources = state.sources(options.personal);
+        let typing = state.typing(&options.recent_words);
+        let sources = state.sources(options.personal, typing);
         glide::decode(
             &sources,
             &state.params,
@@ -624,13 +663,15 @@ impl Suggester {
             options.sentence_start,
             options.personal,
         );
-        let sources = state.sources(options.personal);
+        let typing = state.typing(&options.recent_words);
+        let sources = state.sources(options.personal, typing);
+        let none = Vec::new();
         suggest::predict(
             &sources,
             &state.params,
             &context,
             options.max_results as usize,
-            &state.top_words,
+            state.top_words.get(typing).unwrap_or(&none),
         )
         .into_iter()
         .map(candidate)
@@ -720,6 +761,7 @@ mod tests {
             previous_word: None,
             max_results: 3,
             personal: true,
+            recent_words: Vec::new(),
         }
     }
 
@@ -882,6 +924,7 @@ mod tests {
                 previous_word: Some("I".into()),
                 max_results: 3,
                 personal,
+                recent_words: Vec::new(),
             })
             .into_iter()
             .map(|c| c.text)
@@ -931,6 +974,7 @@ mod tests {
                 previous_word: previous.map(str::to_owned),
                 max_results: 3,
                 personal: true,
+                recent_words: Vec::new(),
             })
             .into_iter()
             .map(|c| c.text)

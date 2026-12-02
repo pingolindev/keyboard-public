@@ -43,15 +43,23 @@ data class WordSuggestions(
 interface WordSuggester {
     /**
      * Suggestions for the word made of [keys], or null while the dictionary
-     * loads. [personal]: use the learned words (not in incognito).
+     * loads. [personal]: use the learned words (not in incognito). [recent]:
+     * the words before it, the last one last; the engine reads the language
+     * being typed from them.
      */
-    fun suggest(keys: List<TypedKey>, autocorrect: Boolean, context: WordContext, personal: Boolean): WordSuggestions?
+    fun suggest(
+        keys: List<TypedKey>,
+        autocorrect: Boolean,
+        context: WordContext,
+        personal: Boolean,
+        recent: List<String> = emptyList(),
+    ): WordSuggestions?
 
     /** Words that may come next. */
-    fun predict(context: WordContext, personal: Boolean): List<String>
+    fun predict(context: WordContext, personal: Boolean, recent: List<String> = emptyList()): List<String>
 
     /** The words a finger's path over the keys may spell, best first (glide typing). */
-    fun glide(points: List<GlidePoint>, context: WordContext, personal: Boolean): List<String>
+    fun glide(points: List<GlidePoint>, context: WordContext, personal: Boolean, recent: List<String> = emptyList()): List<String>
 
     /** The user typed [word] where learning is allowed. */
     fun learn(word: String, context: WordContext)
@@ -113,7 +121,13 @@ class Engine(context: Context) : WordSuggester {
 
     private fun current(): Suggester? = synchronized(lock) { suggester }
 
-    override fun suggest(keys: List<TypedKey>, autocorrect: Boolean, context: WordContext, personal: Boolean): WordSuggestions? {
+    override fun suggest(
+        keys: List<TypedKey>,
+        autocorrect: Boolean,
+        context: WordContext,
+        personal: Boolean,
+        recent: List<String>,
+    ): WordSuggestions? {
         val engine = current() ?: return null
         val taps = keys.map { key ->
             val position = if (key.x != null && key.y != null) Point(key.x, key.y) else null
@@ -126,6 +140,7 @@ class Engine(context: Context) : WordSuggester {
             previousWord = context.previous,
             maxResults = MAX_RESULTS.toUInt(),
             personal = personal,
+            recentWords = recent,
         )
         val result = engine.suggest(taps, options)
         return WordSuggestions(
@@ -136,24 +151,26 @@ class Engine(context: Context) : WordSuggester {
         )
     }
 
-    override fun glide(points: List<GlidePoint>, context: WordContext, personal: Boolean): List<String> {
+    override fun glide(points: List<GlidePoint>, context: WordContext, personal: Boolean, recent: List<String>): List<String> {
         val engine = current() ?: return emptyList()
         val options = GlideOptions(
             sentenceStart = context.sentenceStart,
             previousWord = context.previous,
             maxResults = MAX_RESULTS.toUInt(),
             personal = personal,
+            recentWords = recent,
         )
         return engine.glide(points.map { Point(it.x, it.y) }, options).map { it.text }
     }
 
-    override fun predict(context: WordContext, personal: Boolean): List<String> {
+    override fun predict(context: WordContext, personal: Boolean, recent: List<String>): List<String> {
         val engine = current() ?: return emptyList()
         val options = PredictOptions(
             sentenceStart = context.sentenceStart,
             previousWord = context.previous,
             maxResults = PREDICTIONS.toUInt(),
             personal = personal,
+            recentWords = recent,
         )
         return engine.predict(options).map { it.text }
     }

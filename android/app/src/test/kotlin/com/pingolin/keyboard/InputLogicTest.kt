@@ -254,8 +254,20 @@ private class FakeSuggester : WordSuggester {
     var lastAutocorrect: Boolean? = null
     val personalAsked = mutableListOf<Boolean>()
 
-    override fun suggest(keys: List<TypedKey>, autocorrect: Boolean, context: WordContext, personal: Boolean): WordSuggestions {
+    /** The words before, as each kind of question last got them. */
+    var lastRecent: List<String>? = null
+    var lastPredictRecent: List<String>? = null
+    var lastGlideRecent: List<String>? = null
+
+    override fun suggest(
+        keys: List<TypedKey>,
+        autocorrect: Boolean,
+        context: WordContext,
+        personal: Boolean,
+        recent: List<String>,
+    ): WordSuggestions {
         lastContext = context
+        lastRecent = recent
         lastAutocorrect = autocorrect
         personalAsked += personal
         val typed = keys.joinToString("") { it.text }
@@ -269,14 +281,16 @@ private class FakeSuggester : WordSuggester {
     var lastGlideContext: WordContext? = null
     var glidesAsked = 0
 
-    override fun glide(points: List<GlidePoint>, context: WordContext, personal: Boolean): List<String> {
+    override fun glide(points: List<GlidePoint>, context: WordContext, personal: Boolean, recent: List<String>): List<String> {
         lastGlideContext = context
+        lastGlideRecent = recent
         glidesAsked++
         personalAsked += personal
         return glides
     }
 
-    override fun predict(context: WordContext, personal: Boolean): List<String> {
+    override fun predict(context: WordContext, personal: Boolean, recent: List<String>): List<String> {
+        lastPredictRecent = recent
         personalAsked += personal
         return when {
             context.previous != null -> next[context.previous.lowercase()].orEmpty()
@@ -1758,6 +1772,34 @@ class InputLogicTest {
         start(addresses)
         type("thanks @john.ok")
         assertEquals("thanks @john. ok", editor.toString())
+    }
+
+    @Test
+    fun theWordsBeforeGoToTheEngineForTheLanguage() {
+        start()
+        type("ich bin ")
+        assertEquals(listOf("ich", "bin"), engine.lastPredictRecent)
+        type("im")
+        assertEquals(listOf("ich", "bin"), engine.lastRecent)
+        // A glide gets them too.
+        type(" ")
+        logic.onGlide(path, ShiftState.OFF)
+        assertEquals(listOf("ich", "bin", "im"), engine.lastGlideRecent)
+    }
+
+    @Test
+    fun theWordsBeforeAreWordsOnly() {
+        assertEquals(listOf("Hello", "my", "friend"), InputLogic.recentOf("Hello, my friend. "))
+        assertEquals(listOf("see", "or", "it", "don't"), InputLogic.recentOf("see bob@example.com or 42 it (don't) "))
+        assertEquals(emptyList<String>(), InputLogic.recentOf(""))
+        // Eight at most, the last ones.
+        assertEquals(listOf("c", "d", "e", "f", "g", "h", "i", "j"), InputLogic.recentOf("a b c d e f g h i j "))
+        // A word the text before may have cut off at its start is left out.
+        val long = "Abcdefgh " + "word ".repeat(11)
+        assertEquals(64, long.length)
+        assertTrue("Abcdefgh" !in InputLogic.recentOf(long))
+        // The lines before count too: a greeting line and the text after it are one message.
+        assertEquals(listOf("Hallo", "Anna", "wie", "geht's"), InputLogic.recentOf("Hallo Anna,\nwie geht's "))
     }
 
     @Test
