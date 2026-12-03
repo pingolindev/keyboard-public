@@ -95,6 +95,14 @@ class KeyboardService : InputMethodService() {
     private lateinit var settings: KeyboardSettings
     private lateinit var languages: Languages
     private lateinit var engine: Engine
+
+    /**
+     * Whether the field's start values (its cursor, the text around it) are
+     * new: from onStartInput to the keys showing. Android shows the keys
+     * again in the same field, after they were closed, with the EditorInfo
+     * from when the field got focus, so its values are old by then.
+     */
+    private var startValuesNew = false
     private lateinit var logic: InputLogic
 
     /** The languages usable in this field, the current one first. */
@@ -267,6 +275,7 @@ class KeyboardService : InputMethodService() {
         // Until the keys show, typing comes from a hardware keyboard: no
         // composing, suggestions or learning (onStartInputView sets them).
         logic.start(InputPolicy.PLAIN, attribute.initialSelStart, attribute.initialSelEnd)
+        startValuesNew = true
     }
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
@@ -298,15 +307,20 @@ class KeyboardService : InputMethodService() {
         }
         fieldKind = kind
         val policy = policyFor(info, unlocked)
-        // Android 11 and later: the text around the cursor comes with the field, so it is not asked for.
-        val around = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-        logic.start(
-            policy,
-            info.initialSelStart,
-            info.initialSelEnd,
-            if (around) info.getInitialTextBeforeCursor(TextCache.KEEP, 0) else null,
-            if (around) info.getInitialTextAfterCursor(TextCache.AFTER, 0) else null,
-        )
+        if (startValuesNew) {
+            // Android 11 and later: the text around the cursor comes with the field, so it is not asked for.
+            val around = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+            logic.start(
+                policy,
+                info.initialSelStart,
+                info.initialSelEnd,
+                if (around) info.getInitialTextBeforeCursor(TextCache.KEEP, 0) else null,
+                if (around) info.getInitialTextAfterCursor(TextCache.AFTER, 0) else null,
+            )
+        } else {
+            logic.resume(policy)
+        }
+        startValuesNew = false
         keyboard?.setGlideEnabled(settings.glideTyping && policy.compose)
         applyFeedback()
         strip?.closeTools()

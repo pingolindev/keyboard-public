@@ -167,14 +167,18 @@ class InputLogic(
 
     /**
      * A field opens. [before] and [after] are the text around its cursor, if
-     * the field gave it with its start (it then is not asked).
+     * the field gave it with its start (it then is not asked). Text before
+     * that is shorter than the cursor's place, and short of what was asked
+     * for, is not all there is: the field is asked instead.
      */
     fun start(policy: InputPolicy, selStart: Int, selEnd: Int, before: CharSequence? = null, after: CharSequence? = null) = edit {
         pending.clear()
         clearWord()
         resetSpaces()
         field.reset()
-        if (selStart >= 0 && selStart == selEnd) field.seed(before, after)
+        if (selStart >= 0 && selStart == selEnd) {
+            field.seed(before?.takeIf { it.length >= minOf(selStart, TextCache.KEEP) }, after)
+        }
         this.policy = policy
         glideAsked = null
         expected.clear()
@@ -190,6 +194,24 @@ class InputLogic(
         } else {
             show(Strip.EMPTY)
         }
+    }
+
+    /**
+     * The keys open again in the field they were closed in. Android hands over
+     * the field's start values from when it got focus, and what was typed
+     * since made them old (an email body that was empty then): the cursor is
+     * asked of the field, and the text before it is read from the field.
+     */
+    fun resume(policy: InputPolicy) = edit {
+        start(policy, UNKNOWN, UNKNOWN)
+        if (!policy.compose) return@edit
+        val position = field.cursor()
+        if (position == null) {
+            unlocatable = true
+            return@edit
+        }
+        sync(position)
+        if (field.textAfterCursor(1).isNullOrEmpty()) showPredictions()
     }
 
     fun finish() = edit {

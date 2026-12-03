@@ -381,6 +381,48 @@ class InputLogicTest {
     }
 
     @Test
+    fun keysOpenedAgainReadTheFieldInsteadOfItsStart() {
+        // The field got focus empty; what was typed since is in it.
+        start()
+        type("how are ")
+        logic.finish()
+        val asked = editor.asked
+        logic.resume(prose)
+        assertEquals(asked + 1, editor.asked)
+        assertEquals("how are ", logic.textBefore(TextCache.KEEP))
+        // The cursor is known: the next word is predicted, and typing goes on there.
+        assertEquals(Slot("you", Slot.Role.PREDICTION), strip.middle)
+        type("y")
+        assertEquals("how are y", editor.toString())
+        assertEquals(8 to 9, editor.composeFrom to editor.composeTo)
+    }
+
+    @Test
+    fun aStartWhoseTextDoesNotReachItsCursorIsNotBelieved() {
+        editor.text.append("how are ")
+        editor.cursor = 8
+        editor.opened()
+        logic.start(prose, 8, 8, "", "")
+        assertEquals("how are ", logic.textBefore(TextCache.KEEP))
+        // Text that does reach the cursor is taken as it is.
+        logic.start(prose, 8, 8, "how are ", "")
+        val reads = editor.reads
+        assertEquals("how are ", logic.textBefore(TextCache.KEEP))
+        assertEquals(reads, editor.reads)
+    }
+
+    @Test
+    fun keysOpenedAgainInTheMiddleOfAWordGoOnWithIt() {
+        start()
+        type("how ar")
+        logic.finish()
+        logic.resume(prose)
+        assertEquals("how ar", logic.textBefore(TextCache.KEEP))
+        type("e ")
+        assertEquals("how are ", editor.toString())
+    }
+
+    @Test
     fun wordsLearnedFromTheUserAreMarkedAndCanBeForgotten() {
         start()
         type("zorb")
