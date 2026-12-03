@@ -69,6 +69,16 @@ interface WordSuggester {
 
     /** The same where learning is off: remembered only while the keyboard runs. */
     fun reject(word: String)
+
+    /**
+     * Which of [words] the keyboard knows only from the user's typing:
+     * forgetting one takes it out of the suggestions. Asked on the engine's
+     * thread, with the words it found.
+     */
+    fun ownWords(words: List<String>): Set<String>
+
+    /** Forgets a word learned from the user's typing, and the pairs it is in. */
+    fun forget(word: String)
 }
 
 /**
@@ -195,6 +205,20 @@ class Engine(context: Context) : WordSuggester {
 
     override fun reject(word: String) = worker.execute {
         current()?.reject(word)
+    }
+
+    override fun ownWords(words: List<String>): Set<String> {
+        val engine = current() ?: return emptySet()
+        return words.filterTo(HashSet()) { engine.isOwnWord(it) }
+    }
+
+    /** As shown and in lower case; on the engine's thread, before what is asked after it. */
+    override fun forget(word: String) = worker.execute {
+        val (m, s) = synchronized(lock) { model to suggester }
+        if (m == null || s == null) return@execute
+        for (form in setOf(word, word.lowercase())) m.forget(form)
+        s.refreshUserWords()
+        learned.saveSoon()
     }
 
     /** Saves learned words now (the keyboard is closing). */

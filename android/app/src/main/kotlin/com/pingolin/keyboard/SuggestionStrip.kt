@@ -3,8 +3,11 @@
 
 package com.pingolin.keyboard
 
-/** One word in the suggestion strip. */
-data class Slot(val text: String, val role: Role) {
+/**
+ * One word in the suggestion strip. [own]: the keyboard knows the word only
+ * from the user's typing, so holding it offers to forget it.
+ */
+data class Slot(val text: String, val role: Role, val own: Boolean = false) {
     enum class Role {
         /** The word as typed, when a space would change it: tapping keeps it. */
         TYPED,
@@ -37,27 +40,29 @@ data class Strip(val left: Slot?, val middle: Slot?, val right: Slot?) {
          * Lays out the suggestions for [typed]. With an autocorrection a space
          * will apply, the typed word goes left so it can be kept; otherwise the
          * best two other words go to the sides. An emoji for the middle word
-         * takes the right place.
+         * takes the right place. [own]: the words the user can forget.
          */
         fun arrange(
             typed: String,
             suggestions: WordSuggestions?,
             applyAutocorrect: Boolean = true,
             emojiFor: (String) -> String? = { null },
+            own: Set<String> = emptySet(),
         ): Strip {
             if (typed.isEmpty() || suggestions == null) return EMPTY
+            fun slot(text: String, role: Slot.Role) = Slot(text, role, text in own)
             val auto = suggestions.autocorrect?.takeIf { applyAutocorrect && it != typed }
-            val middle = if (auto != null) Slot(auto, Slot.Role.AUTOCORRECT) else Slot(typed, Slot.Role.CURRENT)
+            val middle = if (auto != null) slot(auto, Slot.Role.AUTOCORRECT) else slot(typed, Slot.Role.CURRENT)
             val others = suggestions.candidates.filter { it != typed && it != middle.text }.distinct().iterator()
-            val left = if (auto != null) Slot(typed, Slot.Role.TYPED) else others.nextOrNull()?.let { Slot(it, Slot.Role.SUGGESTION) }
+            val left = if (auto != null) slot(typed, Slot.Role.TYPED) else others.nextOrNull()?.let { slot(it, Slot.Role.SUGGESTION) }
             val right = emojiFor(middle.text)?.let { Slot(it, Slot.Role.EMOJI) }
-                ?: others.nextOrNull()?.let { Slot(it, Slot.Role.SUGGESTION) }
+                ?: others.nextOrNull()?.let { slot(it, Slot.Role.SUGGESTION) }
             return Strip(left, middle, right)
         }
 
-        /** Words that may come next: the likeliest in the middle. */
-        fun predictions(words: List<String>): Strip {
-            val slots = words.distinct().take(3).map { Slot(it, Slot.Role.PREDICTION) }
+        /** Words that may come next: the likeliest in the middle. [own]: the words the user can forget. */
+        fun predictions(words: List<String>, own: Set<String> = emptySet()): Strip {
+            val slots = words.distinct().take(3).map { Slot(it, Slot.Role.PREDICTION, it in own) }
             return Strip(slots.getOrNull(1), slots.getOrNull(0), slots.getOrNull(2))
         }
 

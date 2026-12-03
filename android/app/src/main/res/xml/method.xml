@@ -1,13 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-FileCopyrightText: 2026 Pingolin LLC -->
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-<!-- supportsInlineSuggestions: password managers' suggestions in the strip (Android 11+). -->
+<!-- supportsInlineSuggestions: password managers' suggestions in the strip (Android 11+).
+     suppressesSpellChecker (Android 12+): apps do not run Android's spell checker while this
+     keyboard is up. Its underlines open a menu on a tap that takes the next touch, a key
+     included; the keyboard's own suggestions correct words instead. -->
 <input-method xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     android:settingsActivity="com.pingolin.keyboard.SetupActivity"
     android:supportsInlineSuggestions="true"
     android:supportsSwitchingToNextInputMethod="true"
-    tools:targetApi="r">
+    android:suppressesSpellChecker="true"
+    tools:targetApi="s">
     <subtype
         android:imeSubtypeLocale="en_US"
         android:imeSubtypeMode="keyboard"

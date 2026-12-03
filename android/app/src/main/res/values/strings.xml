@@ -92,6 +92,9 @@
     <string name="key_space">Space</string>
     <string name="key_space_language">Space, %1$s</string>
     <string name="action_next_language">Next language</string>
+    <string name="action_forget_word">Forget word</string>
+    <string name="forget_question">Forget “%1$s”?</string>
+    <string name="forget_button">Forget</string>
     <string name="tools">Tools</string>
     <string name="tools_incognito">Tools. Incognito is on.</string>
     <string name="tools_close">Close tools</string>

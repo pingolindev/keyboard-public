@@ -535,6 +535,33 @@ impl Suggester {
             .collect();
     }
 
+    /// Whether `word` (as shown, or in lower case) is one of the user's
+    /// learned words that no language on has: forgetting it takes it out of
+    /// the suggestions. A word a language has stays suggested whatever the
+    /// user's words say, so it is not one.
+    pub fn is_own_word(&self, word: String) -> bool {
+        let state = self.state();
+        let Some(model) = state.user.as_ref() else {
+            return false;
+        };
+        let lower = word.to_lowercase();
+        let learned = {
+            let m = model.state();
+            m.words.is_known(&word) || m.words.is_known(&lower)
+        };
+        if !learned {
+            return false;
+        }
+        let key = text::key_of(&word);
+        !state.languages.iter().any(|l| {
+            let d = &l.dictionary.inner;
+            d.find(&key).is_some_and(|node| {
+                d.entries(node)
+                    .any(|id| d.spelling(id, &key).to_lowercase() == lower)
+            })
+        })
+    }
+
     /// The user's own words, or None (incognito, before the first unlock).
     pub fn set_user_model(&self, model: Option<Arc<UserModel>>) {
         let mut state = self.state();
@@ -853,6 +880,41 @@ mod tests {
             s.suggest(tap("teh"), options()).autocorrect.as_deref(),
             Some("the")
         );
+    }
+
+    #[test]
+    fn own_words_are_learned_words_no_language_has() {
+        let s = suggester();
+        // No learned words (incognito, before the first unlock): none.
+        assert!(!s.is_own_word("pingo".into()));
+        let model = UserModel::new();
+        s.set_user_model(Some(model.clone()));
+        assert!(!s.is_own_word("pingo".into()));
+        for day in [1, 2] {
+            model.learn("pingo".into(), None, day);
+            model.learn("hello".into(), None, day);
+        }
+        assert!(s.is_own_word("pingo".into()));
+        // As shown at a sentence start.
+        assert!(s.is_own_word("Pingo".into()));
+        // A language has "hello": forgetting would not take it out.
+        assert!(!s.is_own_word("hello".into()));
+        // Typed once: not learned yet.
+        model.learn("zorb".into(), None, 3);
+        assert!(!s.is_own_word("zorb".into()));
+        // Forgotten, it is gone from the suggestions too.
+        s.refresh_user_words();
+        let ping = |s: &Suggester| {
+            s.suggest(tap("ping"), options())
+                .candidates
+                .iter()
+                .any(|c| c.text == "pingo")
+        };
+        assert!(ping(&s));
+        model.forget("pingo".into());
+        s.refresh_user_words();
+        assert!(!s.is_own_word("pingo".into()));
+        assert!(!ping(&s));
     }
 
     #[test]

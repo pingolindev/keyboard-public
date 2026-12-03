@@ -1,0 +1,3 @@
+To remove a word the keyboard learned from your typing, hold it in the suggestions and tap Forget.
+
+Apps no longer underline misspelled words while you type with Pingolin Keyboard. Tapping an underlined word opened a menu that caught the next key, so a comma typed there was lost.

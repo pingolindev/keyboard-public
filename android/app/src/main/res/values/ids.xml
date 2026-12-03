@@ -4,4 +4,6 @@
 <resources>
     <!-- The TalkBack action on Space that switches to the next language. -->
     <item name="action_next_language" type="id" />
+    <!-- The TalkBack action on a word in the suggestions that forgets it. -->
+    <item name="action_forget_word" type="id" />
 </resources>

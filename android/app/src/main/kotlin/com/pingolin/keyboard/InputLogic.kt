@@ -244,7 +244,7 @@ class InputLogic(
         afterCompose()
         val result = WordSuggestions(word, typedIsWord = true, autocorrect = null, candidates = words.drop(1))
         suggestions = result
-        show(Strip.arrange(word, result, applyAutocorrect = false, emojiFor = emojiFor))
+        show(Strip.arrange(word, result, applyAutocorrect = false, emojiFor = emojiFor, own = ownOf(words, policy.personal)))
     }
 
     /**
@@ -340,6 +340,12 @@ class InputLogic(
         }
         resetSpaces()
         show(Strip.EMPTY)
+    }
+
+    /** The user chose to forget a word learned from their typing: the strip asks the engine again. */
+    fun onForget(word: String) = edit {
+        suggester.forget(word)
+        if (composing.isNotEmpty()) refresh() else showPredictions()
     }
 
     /** The same field with other rules (the language or incognito changed). */
@@ -883,10 +889,16 @@ class InputLogic(
         val words = recentOf(before)
         val question = Any()
         asked = question
-        work.run({ if (asked === question) suggester.predict(wordContext, personal, words) else emptyList() }) { words ->
-            if (asked === question) show(Strip.predictions(words))
+        work.run({
+            if (asked === question) suggester.predict(wordContext, personal, words).let { it to ownOf(it, personal) } else null
+        }) { answer ->
+            if (asked === question && answer != null) show(Strip.predictions(answer.first, answer.second))
         }
     }
+
+    /** The words shown that the user can forget: none where learned words are not used. */
+    private fun ownOf(words: List<String>, personal: Boolean): Set<String> =
+        if (personal && words.isNotEmpty()) suggester.ownWords(words) else emptySet()
 
     /**
      * Asks the engine about the word being typed. The answer comes when the
@@ -905,10 +917,18 @@ class InputLogic(
         val question = Any()
         asked = question
         suggestions = null
-        work.run({ if (asked === question) suggester.suggest(taps, first, wordContext, personal, words) else null }) { result ->
+        work.run({
             if (asked === question) {
-                suggestions = result
-                show(Strip.arrange(word, result, corrects, emojiFor))
+                suggester.suggest(taps, first, wordContext, personal, words)?.let { result ->
+                    result to ownOf(listOf(word) + listOfNotNull(result.autocorrect) + result.candidates, personal)
+                }
+            } else {
+                null
+            }
+        }) { answer ->
+            if (asked === question) {
+                suggestions = answer?.first
+                show(Strip.arrange(word, answer?.first, corrects, emojiFor, answer?.second.orEmpty()))
             }
         }
     }

@@ -136,7 +136,7 @@ class KeyboardService : InputMethodService() {
 
     override fun onCreateInputView(): View {
         val keys = KeyboardView(this, ::onKey, engine::setKeys, ::nextLanguage, ::onGlide, ::onGlideMove, logic::onGlideCancel, ::deleteWord)
-        val suggestions = SuggestionStripView(this, ::onPick, ::onTool)
+        val suggestions = SuggestionStripView(this, ::onPick, ::onTool) { logic.onForget(it) }
         val passwords = AutofillBar(this, chipHeight())
         // A password manager's chips cover the words, not the tools button.
         val words = FrameLayout(this).apply {

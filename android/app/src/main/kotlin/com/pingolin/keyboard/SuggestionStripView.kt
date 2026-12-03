@@ -17,6 +17,7 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Button
 import androidx.core.view.ViewCompat
@@ -38,13 +39,17 @@ enum class Tool(val icon: Int, val label: Int, val checkable: Boolean) {
  * being what a space will do. An autocorrection shows in bold; the typed word
  * it would replace shows in quotes, so a tap keeps it. The tools button swaps
  * the words for the tools row. In incognito the strip is tinted and the
- * button shows the incognito mark.
+ * button shows the incognito mark. Holding a word the keyboard learned from
+ * the user asks whether to forget it: the strip shows the question and a
+ * Forget button, and the tools button cancels.
  */
 @SuppressLint("ViewConstructor") // only KeyboardService creates it, in code
 class SuggestionStripView(
     context: Context,
     private val onPick: (Slot) -> Unit,
     private val onTool: (Tool) -> Unit,
+    /** The user chose to forget a word the keyboard learned from them. */
+    private val onForget: (String) -> Unit,
 ) : View(context) {
     private val density = resources.displayMetrics.density
     private val stripHeight = (44 * density).toInt()
@@ -56,6 +61,18 @@ class SuggestionStripView(
     private var checked: Set<Tool> = emptySet()
     private var pressed = NONE
     private val rect = RectF()
+
+    /** The word the strip asks about forgetting, or null. */
+    private var forgetting: String? = null
+
+    /** The press became a long press: lifting the finger picks nothing. */
+    private var held = false
+    private val hold = Runnable {
+        val word = slotAt(pressed)?.takeIf { it.own }?.text ?: return@Runnable
+        held = true
+        KeyFeedback.longPress(this)
+        ask(word)
+    }
 
     private var labelColor = 0
     private var accentColor = 0
@@ -112,11 +129,22 @@ class SuggestionStripView(
         changed()
     }
 
+    /** Back to the words: the tools row or a question about forgetting goes. */
     fun closeTools() {
-        if (!toolsOpen) return
+        if (!toolsOpen && forgetting == null) return
+        toolsOpen = false
+        forgetting = null
+        pressed = NONE
+        changed()
+    }
+
+    private fun ask(word: String) {
+        forgetting = word
         toolsOpen = false
         pressed = NONE
         changed()
+        // With TalkBack on, the question is read out.
+        accessibility.getAccessibilityNodeProvider(this)?.performAction(QUESTION, AccessibilityNodeInfoCompat.ACTION_ACCESSIBILITY_FOCUS, null)
     }
 
     private fun changed() {
@@ -131,6 +159,16 @@ class SuggestionStripView(
     private val rtl: Boolean get() = layoutDirection == LAYOUT_DIRECTION_RTL
 
     private fun cells(): Int = if (toolsOpen) TOOLS.size else SLOTS
+
+    /** The question about forgetting: the first two cells; the Forget button: the last. */
+    private fun questionBounds(out: RectF) {
+        bounds(if (rtl) 2 else 1, out)
+        val first = out.left
+        bounds(if (rtl) 3 else 2, out)
+        out.set(minOf(first, out.left), 0f, maxOf(first + out.width(), out.right), height.toFloat())
+    }
+
+    private fun forgetBounds(out: RectF) = bounds(if (rtl) 1 else SLOTS, out)
 
     /** Item [id]: [BUTTON], or cell id - 1 counted from the left of the screen. */
     private fun bounds(id: Int, out: RectF) {
@@ -148,6 +186,10 @@ class SuggestionStripView(
     private fun itemAt(x: Float): Int {
         val button = height.toFloat()
         if (if (rtl) x >= width - button else x < button) return BUTTON
+        if (forgetting != null) {
+            forgetBounds(rect)
+            return if (x >= rect.left && x < rect.right) FORGET else QUESTION
+        }
         val start = if (rtl) 0f else button
         val w = (width - button) / cells()
         return 1 + ((x - start) / w).toInt().coerceIn(0, cells() - 1)
@@ -155,22 +197,25 @@ class SuggestionStripView(
 
     /** The word in cell [id]; the middle stays in the middle. */
     private fun slotAt(id: Int): Slot? {
-        if (toolsOpen || id == BUTTON) return null
+        if (toolsOpen || forgetting != null || id == BUTTON || id > SLOTS) return null
         val index = id - 1
         return strip.slots.getOrNull(if (rtl) SLOTS - 1 - index else index)
     }
 
     /** The tool in cell [id], the first next to the button. */
     private fun toolAt(id: Int): Tool? {
-        if (!toolsOpen || id == BUTTON) return null
+        if (!toolsOpen || forgetting != null || id == BUTTON || id > TOOLS.size) return null
         val index = id - 1
         return TOOLS.getOrNull(if (rtl) TOOLS.size - 1 - index else index)
     }
 
-    private fun hasItem(id: Int): Boolean = id == BUTTON || slotAt(id) != null || toolAt(id) != null
+    private fun hasItem(id: Int): Boolean = when {
+        forgetting != null -> id == BUTTON || id == FORGET
+        else -> id == BUTTON || slotAt(id) != null || toolAt(id) != null
+    }
 
     private fun buttonIcon(): Int = when {
-        toolsOpen -> R.drawable.ic_tools_close
+        toolsOpen || forgetting != null -> R.drawable.ic_tools_close
         incognito -> R.drawable.ic_incognito
         else -> R.drawable.ic_tools_open
     }
@@ -180,6 +225,11 @@ class SuggestionStripView(
         bounds(BUTTON, rect)
         if (pressed == BUTTON) canvas.drawRect(rect, pressedPaint)
         drawIcon(canvas, buttonIcon(), rect, labelColor)
+        val word = forgetting
+        if (word != null) {
+            drawQuestion(canvas, word)
+            return
+        }
         for (id in 1..cells()) {
             bounds(id, rect)
             if (id == pressed && hasItem(id)) canvas.drawRect(rect, pressedPaint)
@@ -202,6 +252,20 @@ class SuggestionStripView(
         }
     }
 
+    private fun drawQuestion(canvas: Canvas, word: String) {
+        val baseline = height / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
+        questionBounds(rect)
+        val question = TextUtils.ellipsize(context.getString(R.string.forget_question, word), textPaint, rect.width() - 2 * padding, TextUtils.TruncateAt.MIDDLE)
+        canvas.drawText(question, 0, question.length, rect.centerX(), baseline, textPaint)
+        forgetBounds(rect)
+        if (pressed == FORGET) canvas.drawRect(rect, pressedPaint)
+        val inset = 6 * density
+        canvas.drawRoundRect(rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset, 8 * density, 8 * density, checkedPaint)
+        boldPaint.color = accentColor
+        canvas.drawText(context.getString(R.string.forget_button), rect.centerX(), baseline, boldPaint)
+        boldPaint.color = labelColor
+    }
+
     private fun drawIcon(canvas: Canvas, res: Int, area: RectF, color: Int) {
         val icon = icons.getOrPut(res) { requireNotNull(context.getDrawable(res)).mutate() }
         val left = (area.centerX() - iconSize / 2f).toInt()
@@ -215,6 +279,13 @@ class SuggestionStripView(
         if (slot.role == Slot.Role.TYPED) "“${slot.text}”" else slot.text
 
     private fun describe(id: Int): String {
+        forgetting?.let { word ->
+            return when (id) {
+                BUTTON -> context.getString(android.R.string.cancel)
+                FORGET -> context.getString(R.string.forget_button)
+                else -> context.getString(R.string.forget_question, word)
+            }
+        }
         if (id == BUTTON) {
             return context.getString(
                 when {
@@ -230,6 +301,12 @@ class SuggestionStripView(
     }
 
     private fun activate(id: Int) {
+        val word = forgetting
+        if (word != null) {
+            closeTools()
+            if (id == FORGET) onForget(word)
+            return
+        }
         if (id == BUTTON) {
             toolsOpen = !toolsOpen
             changed()
@@ -250,15 +327,20 @@ class SuggestionStripView(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 pressed = item
+                held = false
+                if (slotAt(item)?.own == true) postDelayed(hold, ViewConfiguration.getLongPressTimeout().toLong())
                 invalidate()
             }
             MotionEvent.ACTION_MOVE -> if (item != pressed && pressed != NONE) {
+                removeCallbacks(hold)
                 pressed = NONE
                 invalidate()
             }
             MotionEvent.ACTION_UP -> {
-                val hit = item == pressed && hasItem(item)
+                removeCallbacks(hold)
+                val hit = item == pressed && hasItem(item) && !held
                 pressed = NONE
+                held = false
                 invalidate()
                 if (hit) {
                     KeyFeedback.tap(this)
@@ -266,7 +348,9 @@ class SuggestionStripView(
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(hold)
                 pressed = NONE
+                held = false
                 invalidate()
             }
         }
@@ -282,11 +366,16 @@ class SuggestionStripView(
 
         override fun getVirtualViewAt(x: Float, y: Float): Int {
             val item = itemAt(x)
-            return if (hasItem(item)) item else INVALID_ID
+            return if (hasItem(item) || item == QUESTION) item else INVALID_ID
         }
 
         override fun getVisibleVirtualViews(virtualViewIds: MutableList<Int>) {
             virtualViewIds.add(BUTTON)
+            if (forgetting != null) {
+                virtualViewIds.add(QUESTION)
+                virtualViewIds.add(FORGET)
+                return
+            }
             for (id in 1..cells()) if (hasItem(id)) virtualViewIds.add(id)
         }
 
@@ -297,14 +386,28 @@ class SuggestionStripView(
                 node.isCheckable = true
                 node.isChecked = it in checked
             }
-            bounds(virtualViewId, area)
+            when {
+                forgetting != null && virtualViewId == QUESTION -> questionBounds(area)
+                forgetting != null && virtualViewId == FORGET -> forgetBounds(area)
+                else -> bounds(virtualViewId, area)
+            }
             box.set(area.left.toInt(), 0, area.right.toInt(), height.coerceAtLeast(1))
             @Suppress("DEPRECATION") // ExploreByTouchHelper still needs bounds in the parent
             node.setBoundsInParent(box)
+            if (forgetting != null && virtualViewId == QUESTION) node.className = android.widget.TextView::class.java.name
             if (hasItem(virtualViewId)) node.addAction(AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_CLICK)
+            // A word the keyboard learned from the user can be forgotten from here too.
+            if (slotAt(virtualViewId)?.own == true) {
+                node.addAction(AccessibilityNodeInfoCompat.AccessibilityActionCompat(R.id.action_forget_word, context.getString(R.string.action_forget_word)))
+            }
         }
 
         override fun onPerformActionForVirtualView(virtualViewId: Int, action: Int, arguments: Bundle?): Boolean {
+            if (action == R.id.action_forget_word) {
+                val word = slotAt(virtualViewId)?.takeIf { it.own }?.text ?: return false
+                ask(word)
+                return true
+            }
             if (action != AccessibilityNodeInfoCompat.ACTION_CLICK || !hasItem(virtualViewId)) return false
             activate(virtualViewId)
             sendEventForVirtualView(virtualViewId, AccessibilityEvent.TYPE_VIEW_CLICKED)
@@ -316,6 +419,10 @@ class SuggestionStripView(
         const val SLOTS = 3
         const val BUTTON = 0
         const val NONE = -1
+
+        /** The question about forgetting a word, and its Forget button. */
+        const val QUESTION = 100
+        const val FORGET = 101
         val TOOLS = Tool.entries
     }
 }

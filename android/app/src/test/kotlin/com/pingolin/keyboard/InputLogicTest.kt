@@ -246,7 +246,7 @@ private class LateWork : Work {
 private class FakeSuggester : WordSuggester {
     val fixes = mutableMapOf("teh" to "the", "Teh" to "The", "dont" to "don't", "helo" to "hello", "inthe" to "in the")
     val words = setOf("the", "then", "they", "hello", "help", "there", "how", "are", "you")
-    val next = mapOf("hello" to listOf("there", "you"), "how" to listOf("are"), "are" to listOf("you"))
+    val next = mapOf("hello" to listOf("there", "you"), "how" to listOf("are"), "are" to listOf("you"), "call" to listOf("zorblat", "you"))
     val learned = mutableListOf<Pair<String, WordContext>>()
     val kept = mutableListOf<String>()
     val rejected = mutableListOf<String>()
@@ -272,8 +272,9 @@ private class FakeSuggester : WordSuggester {
         personalAsked += personal
         val typed = keys.joinToString("") { it.text }
         val fix = fixes[typed]?.takeIf { autocorrect && typed !in rejected && typed !in kept }
-        val candidates = listOfNotNull(fixes[typed]) + words.filter { it.startsWith(typed) && it != typed }
-        return WordSuggestions(typed, typed in words, fix, candidates)
+        val known = if (personal) words + own else words
+        val candidates = listOfNotNull(fixes[typed]) + known.filter { it.startsWith(typed) && it != typed }
+        return WordSuggestions(typed, typed in known, fix, candidates)
     }
 
     /** What a glide gives: set by a test. */
@@ -293,7 +294,7 @@ private class FakeSuggester : WordSuggester {
         lastPredictRecent = recent
         personalAsked += personal
         return when {
-            context.previous != null -> next[context.previous.lowercase()].orEmpty()
+            context.previous != null -> next[context.previous.lowercase()].orEmpty().filter { personal || it !in own }.filter { it in words || it in own }
             context.sentenceStart -> listOf("I", "The", "How")
             else -> emptyList()
         }
@@ -309,6 +310,21 @@ private class FakeSuggester : WordSuggester {
 
     override fun reject(word: String) {
         rejected += word
+    }
+
+    /** Words known only from the user's typing. */
+    val own = mutableSetOf("zorblat")
+    val forgotten = mutableListOf<String>()
+    var ownAsked = 0
+
+    override fun ownWords(words: List<String>): Set<String> {
+        ownAsked++
+        return words.filterTo(HashSet()) { it in own }
+    }
+
+    override fun forget(word: String) {
+        forgotten += word
+        own -= word
     }
 }
 
@@ -362,6 +378,47 @@ class InputLogicTest {
         assertTrue(logic.isComposing)
         assertEquals(listOf("teh", "the", null), words())
         assertEquals(Slot.Role.AUTOCORRECT, strip.middle?.role)
+    }
+
+    @Test
+    fun wordsLearnedFromTheUserAreMarkedAndCanBeForgotten() {
+        start()
+        type("zorb")
+        assertEquals(Slot("zorblat", Slot.Role.SUGGESTION, own = true), strip.left)
+        assertEquals(Slot("zorb", Slot.Role.CURRENT), strip.middle)
+        logic.onForget("zorblat")
+        assertEquals(listOf("zorblat"), engine.forgotten)
+        assertEquals(listOf(null, "zorb", null), words())
+        // The word being typed stays as it was.
+        assertEquals("zorb", editor.toString())
+        assertTrue(logic.isComposing)
+    }
+
+    @Test
+    fun dictionaryWordsCannotBeForgotten() {
+        start()
+        type("hel")
+        assertTrue(strip.slots.filterNotNull().none { it.own })
+    }
+
+    @Test
+    fun aPredictionLearnedFromTheUserCanBeForgottenToo() {
+        start()
+        type("call ")
+        assertEquals(Slot("zorblat", Slot.Role.PREDICTION, own = true), strip.middle)
+        assertEquals(Slot("you", Slot.Role.PREDICTION), strip.left)
+        logic.onForget("zorblat")
+        assertEquals(listOf(null, "you", null), words())
+        assertEquals("call ", editor.toString())
+    }
+
+    @Test
+    fun whereLearnedWordsAreNotUsedNothingIsOfferedToForget() {
+        start(prose.copy(personal = false, learn = false))
+        type("zorb")
+        type(" call ")
+        assertEquals(0, engine.ownAsked)
+        assertTrue(strip.slots.filterNotNull().none { it.own })
     }
 
     @Test

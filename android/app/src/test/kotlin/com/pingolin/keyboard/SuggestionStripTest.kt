@@ -27,6 +27,20 @@ class SuggestionStripTest {
     }
 
     @Test
+    fun wordsTheUserCanForgetAreMarked() {
+        val strip = Strip.arrange("zorb", result(null, "zorblat", "zorba", typed = "zorb"), own = setOf("zorblat", "zorb"))
+        assertEquals(Slot("zorblat", Slot.Role.SUGGESTION, own = true), strip.left)
+        assertEquals(Slot("zorb", Slot.Role.CURRENT, own = true), strip.middle)
+        assertEquals(Slot("zorba", Slot.Role.SUGGESTION), strip.right)
+        // An emoji is never one.
+        val emoji = Strip.arrange("zorblat", result(null, typed = "zorblat"), emojiFor = { "🙂" }, own = setOf("zorblat", "🙂"))
+        assertEquals(Slot("🙂", Slot.Role.EMOJI), emoji.right)
+        val next = Strip.predictions(listOf("zorblat", "you"), own = setOf("zorblat"))
+        assertEquals(Slot("zorblat", Slot.Role.PREDICTION, own = true), next.middle)
+        assertEquals(Slot("you", Slot.Role.PREDICTION), next.left)
+    }
+
+    @Test
     fun repeatsAndTheTypedWordAreNotShownTwice() {
         val strip = Strip.arrange("teh", result("the", "the", "teh", "the", "tea"))
         assertEquals(listOf("teh", "the", "tea"), strip.slots.map { it?.text })
