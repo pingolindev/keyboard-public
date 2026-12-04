@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! cargo run --release --example replay -- <dictionary-dir> [--words N] [--sigma S]
-//!     [--seed X] [--kss] [--sentences <tatoeba.tsv>] [--spaces <tatoeba.tsv>] [--glide]
+//!     [--seed X] [--kss] [--sentences <tatoeba.tsv>] [--spaces <tatoeba.tsv>]
+//!     [--apostrophes <tatoeba.tsv>] [--glide]
 //!     [--languages <dir>,<dir>...] [--set param=value]...
 //! ```
 //!
@@ -25,8 +26,11 @@
 //! one typed, `<dictionary-dir>`, among them): typing German with English as
 //! the current language is `de --languages en-US,de`. `--spaces` types their neighboring words without the space
 //! between them, and with a letter of the bottom row hit in its place, and
-//! counts the held-out words that get cut in two.
+//! counts the held-out words that get cut in two. `--apostrophes` types
+//! their words with an apostrophe without it ("dont", "were" for "we're"), and
+//! the words that are also one with an apostrophe ("were") as they are.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use pingolin_keyboard_engine::dictionary::build;
@@ -142,6 +146,7 @@ fn set_param(p: &mut Params, name: &str, v: f32) {
         "completion_char" => &mut p.completion_char,
         "accent" => &mut p.accent,
         "apostrophe" => &mut p.apostrophe,
+        "apostrophe_margin" => &mut p.apostrophe_margin,
         "missed_space" => &mut p.missed_space,
         "split_margin" => &mut p.split_margin,
         "space_slip_max" => &mut p.space_slip_max,
@@ -175,6 +180,7 @@ fn main() {
     let mut kss = false;
     let mut sentences: Option<String> = None;
     let mut spaces: Option<String> = None;
+    let mut apostrophes: Option<String> = None;
     let mut languages: Vec<String> = Vec::new();
     let mut glide = false;
     let mut params = Params::default();
@@ -188,6 +194,7 @@ fn main() {
             "--kss" => kss = true,
             "--sentences" => sentences = Some(value()),
             "--spaces" => spaces = Some(value()),
+            "--apostrophes" => apostrophes = Some(value()),
             "--languages" => languages = value().split(',').map(str::to_owned).collect(),
             "--glide" => glide = true,
             "--set" => {
@@ -209,6 +216,10 @@ fn main() {
 
     if let Some(path) = sentences {
         sentence_replay(&list, &params, &path, count, sigma, seed, &dir, &languages);
+        return;
+    }
+    if let Some(path) = apostrophes {
+        apostrophe_replay(&list, &params, &path, count, sigma, seed);
         return;
     }
     let typeable = |w: &str| key_of(w).iter().all(|c| c.is_ascii_lowercase());
@@ -716,6 +727,184 @@ fn sentence_replay(
     );
 }
 
+/// Apostrophes left out. Every word of held-out Tatoeba sentences with an
+/// apostrophe is typed without it ("dont", "im" in mid-sentence), with noise
+/// of `sigma` key sizes and the word before as context. Every word that is
+/// also a word with an apostrophe ("were", "its") is typed as it is: it must
+/// stay. Counts by word, the commonest first.
+fn apostrophe_replay(
+    list: &WordList,
+    params: &Params,
+    path: &str,
+    count: usize,
+    sigma: f64,
+    seed: u64,
+) {
+    let suggester = Suggester::with_params(
+        Dictionary::new(build(list).expect("build")).expect("load"),
+        params.clone(),
+    );
+    let row_height = 1.3f32;
+    let keys = layout_keys(row_height);
+    suggester.set_keys(keys.iter().map(|k| k.1.clone()).collect());
+    let key_center = |c: char| keys.iter().find(|k| k.0 == c).map(|k| k.1.clone());
+    // The letters of the words with an apostrophe.
+    let twins: std::collections::HashSet<Vec<char>> = list
+        .words
+        .iter()
+        .filter(|w| w.word.contains('\''))
+        .map(|w| key_of(&w.word))
+        .collect();
+    let mut rng = Rng(seed | 1);
+    let text = std::fs::read_to_string(path).expect("sentences");
+    // word -> (typed, put back or kept, changed to another word)
+    let mut contractions: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    let mut plain: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    let mut recent: Vec<String> = Vec::new();
+    let mut done = 0usize;
+    'sentences: for line in text.lines() {
+        let mut fields = line.split('\t');
+        let (Some(id), Some(_), Some(sentence)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if !id.parse::<u64>().is_ok_and(|id| id % 100 == 0) {
+            continue;
+        }
+        let toks = sentence_words(sentence);
+        if toks
+            .iter()
+            .any(|(w, _)| ["Tom", "Mary", "Tom's", "Mary's"].contains(&w.as_str()))
+        {
+            continue;
+        }
+        let mut previous: Option<String> = None;
+        for (word, start) in toks {
+            let letters = key_of(&word);
+            if letters.is_empty() || !letters.iter().all(|c| key_center(*c).is_some()) {
+                previous = None;
+                continue;
+            }
+            let apostrophe = word.contains('\'');
+            let twin = !apostrophe && twins.contains(&letters);
+            if apostrophe || twin {
+                // "I'm" in mid-sentence is typed "im"; names keep their capital.
+                let capital = start
+                    || (word.chars().next().is_some_and(char::is_uppercase)
+                        && !word.starts_with("I'"));
+                let taps: Vec<Tap> = letters
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| key_center(*c).map(|k| (i, k)))
+                    .map(|(i, k)| {
+                        let x = k.x + (rng.gauss() * sigma) as f32 * k.width;
+                        let y = k.y + (rng.gauss() * sigma) as f32 * k.height;
+                        let letter = hit_key(&keys, x, y, row_height);
+                        let text = if capital && i == 0 {
+                            letter.to_uppercase().collect()
+                        } else {
+                            letter.to_string()
+                        };
+                        Tap {
+                            text,
+                            position: Some(Point { x, y }),
+                        }
+                    })
+                    .collect();
+                let typed: String = taps.iter().map(|t| t.text.as_str()).collect();
+                let out = suggester.suggest(
+                    taps,
+                    SuggestOptions {
+                        autocorrect: true,
+                        block_offensive: true,
+                        sentence_start: start,
+                        previous_word: previous.clone(),
+                        max_results: 5,
+                        personal: true,
+                        recent_words: recent.clone(),
+                    },
+                );
+                let committed = out.autocorrect.clone().unwrap_or(typed);
+                let tally = if apostrophe {
+                    &mut contractions
+                } else {
+                    &mut plain
+                };
+                let t = tally.entry(word.to_lowercase()).or_default();
+                t.0 += 1;
+                if committed == word {
+                    t.1 += 1;
+                } else if !apostrophe
+                    && committed.to_lowercase().replace('\'', "") == word.to_lowercase()
+                {
+                    t.2 += 1;
+                } else if apostrophe {
+                    t.2 += (committed.to_lowercase() != word.to_lowercase().replace('\'', ""))
+                        as usize;
+                }
+                done += 1;
+                if done >= count {
+                    break 'sentences;
+                }
+            }
+            recent.push(word.clone());
+            if recent.len() > 8 {
+                recent.remove(0);
+            }
+            previous = Some(word);
+        }
+    }
+    let total = |m: &HashMap<String, (usize, usize, usize)>| {
+        m.values()
+            .fold((0, 0, 0), |a, v| (a.0 + v.0, a.1 + v.1, a.2 + v.2))
+    };
+    let pct = |n: usize, of: usize| 100.0 * n as f64 / of.max(1) as f64;
+    let by_count = |m: &HashMap<String, (usize, usize, usize)>| {
+        let mut v: Vec<_> = m.iter().map(|(w, t)| (w.clone(), *t)).collect();
+        v.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+        v
+    };
+    println!("{params:?}");
+    let (n, back, other) = total(&contractions);
+    println!("apostrophes: {n} words with one, typed without it, sigma {sigma}");
+    println!(
+        "  put back:                  {:.1}% ({back}/{n})",
+        pct(back, n)
+    );
+    println!(
+        "  left without it:           {:.1}%",
+        pct(n - back - other, n)
+    );
+    println!(
+        "  changed to another word:   {:.1}% ({other}/{n})",
+        pct(other, n)
+    );
+    let line = by_count(&contractions)
+        .iter()
+        .take(40)
+        .map(|(w, t)| format!("{w} {:.0}% of {}", pct(t.1, t.0), t.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("  by word: {line}");
+    let (n, kept, given) = total(&plain);
+    println!("twins: {n} words that are also a word with an apostrophe, typed as they are");
+    println!(
+        "  kept:                      {:.1}% ({kept}/{n})",
+        pct(kept, n)
+    );
+    println!(
+        "  given an apostrophe:       {:.2}% ({given}/{n})",
+        pct(given, n)
+    );
+    let line = by_count(&plain)
+        .iter()
+        .take(25)
+        .map(|(w, t)| format!("{w} {:.1}% changed of {}", pct(t.2, t.0), t.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("  by word: {line}");
+}
+
 /// The space bar of the letters layout, placed like `layout_keys` places the
 /// letters, as a key that types a space.
 fn space_bar(row_height: f32) -> Option<KeyCenter> {
@@ -871,6 +1060,7 @@ fn space_replay(
     }
 
     let (mut cut, mut cut_off_center, mut off_center) = (0usize, 0usize, 0usize);
+    let mut cut_words: Vec<String> = Vec::new();
     for w in held_out {
         let lower = w.word.to_lowercase();
         let Some(taps) = exact(&lower) else {
@@ -879,7 +1069,11 @@ fn space_replay(
         let splits = |out: pingolin_keyboard_engine::Suggestions| {
             out.autocorrect.is_some_and(|a| a.contains(' '))
         };
-        cut += splits(without.suggest(taps.clone(), options(None, false))) as usize;
+        let out = without.suggest(taps.clone(), options(None, false));
+        if let Some(a) = out.autocorrect.as_deref().filter(|a| a.contains(' ')) {
+            cut_words.push(format!("{lower} > {a}"));
+        }
+        cut += splits(out) as usize;
         // Off the centers by a spread of 0.2 key sizes, where every tap
         // still types its letter.
         let moved: Vec<Tap> = taps
@@ -928,6 +1122,7 @@ fn space_replay(
         held_out.len(),
         pct(cut_off_center, off_center)
     );
+    println!("  cut: {}", cut_words.join(", "));
 }
 
 /// The key letter a tap at (x, y) types (see `hit`).

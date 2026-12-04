@@ -1,0 +1,1 @@
+In English, autocorrect adds apostrophes more often: the word before tells "were" from "we're", "lets" from "let's" and "id" from "I'd". Two words typed without a space between them are split more often too ("ilove" becomes "I love").

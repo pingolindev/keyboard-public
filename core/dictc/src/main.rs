@@ -9,6 +9,7 @@
 //! dictc import-aosp <wordlist> <out-dir> [--max-words N]
 //!                                               AOSP .combined word list -> word list
 //! dictc import-pairs <sentences.tsv> <dictionary-dir> [--exclude W,W] [--holdout N] [--min-count N]
+//!     [--followers N] [--twins N]
 //!                                               Tatoeba sentences -> pairs.tsv
 //! ```
 //!
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use pingolin_keyboard_engine::dictionary::{Dictionary, build};
-use pingolin_keyboard_engine::text::{is_connector, key_of, nfc};
+use pingolin_keyboard_engine::text::{is_apostrophe, is_connector, key_of, nfc};
 use pingolin_keyboard_engine::wordlist::{
     FLAG_OFFENSIVE, SENTENCE_START, WordList, check_word, parse_words,
 };
@@ -56,7 +57,8 @@ const USAGE: &str = "usage:
   dictc compile <dictionary-dir> <out.pkd>
   dictc info <file.pkd>
   dictc import-aosp <wordlist.combined> <out-dir> [--max-words N]
-  dictc import-pairs <sentences.tsv> <dictionary-dir> [--exclude W,W] [--holdout N] [--min-count N]";
+  dictc import-pairs <sentences.tsv> <dictionary-dir> [--exclude W,W] [--holdout N] [--min-count N]
+      [--followers N] [--twins N]";
 
 /// `--name value` options, and the rest.
 fn split_options(args: &[String]) -> (Vec<String>, HashMap<String, String>) {
@@ -401,9 +403,16 @@ fn unicode_mark(c: char) -> bool {
         && !is_connector(c)
 }
 
+/// Counts word pairs in sentences. Each word keeps its `--followers`
+/// commonest followers (16), seen at least `--min-count` times (2). Beyond
+/// them, `--twins` keeps every pair of the commonest groups of words that are
+/// also another word with an apostrophe ("its", "it's"; none by default): the
+/// keyboard tells them apart by the word before.
 fn import_pairs(input: &Path, dir: &Path, options: &HashMap<String, String>) -> Result<(), String> {
     let holdout = number(options, "holdout", 100)?.max(1);
     let min_count = number(options, "min-count", 2)?.max(1) as u32;
+    let followers = number(options, "followers", 16)?.max(1);
+    let twin_groups = number(options, "twins", 0)?;
     let exclude: Vec<String> = options
         .get("exclude")
         .map(|v| {
@@ -469,13 +478,14 @@ fn import_pairs(input: &Path, dir: &Path, options: &HashMap<String, String>) -> 
             previous = id;
         }
     }
-    let mut by_previous: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
+    let twins = twin_words(&names, &suggestable, &pairs, twin_groups);
+    let mut by_previous: BTreeMap<String, Vec<(u32, String, bool)>> = BTreeMap::new();
     for ((p, n), count) in pairs {
         if count >= min_count {
             by_previous
                 .entry(names[p as usize].clone())
                 .or_default()
-                .push((count, names[n as usize].clone()));
+                .push((count, names[n as usize].clone(), twins.contains(&n)));
         }
     }
     let mut out = String::from(
@@ -487,32 +497,113 @@ fn import_pairs(input: &Path, dir: &Path, options: &HashMap<String, String>) -> 
          #\n\
          # previous<TAB>next<TAB>count; next \"*\" is the total after previous\n",
     );
-    let mut kept = 0;
+    let (mut kept, mut beyond) = (0, 0);
     for (previous, mut next) in by_previous {
         next.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        next.truncate(16);
+        let mut rank = 0;
+        next.retain(|(_, _, twin)| {
+            rank += 1;
+            beyond += usize::from(rank > followers && *twin);
+            rank <= followers || *twin
+        });
         let id = if previous == SENTENCE_START {
             0
         } else {
             id_of[&previous]
         };
         out.push_str(&format!("{previous}\t*\t{}\n", totals[&id]));
-        for (count, word) in next {
+        for (count, word, _) in next {
             out.push_str(&format!("{previous}\t{word}\t{count}\n"));
             kept += 1;
         }
     }
     write_atomically(&dir.join("pairs.tsv"), out.as_bytes())?;
     println!(
-        "{}: {kept} pairs from {used} sentences ({held} held out, {excluded} with excluded words)",
-        dir.join("pairs.tsv").display()
+        "{}: {kept} pairs from {used} sentences ({held} held out, {excluded} with excluded words), \
+         {beyond} of them kept for {} words that are also words with an apostrophe",
+        dir.join("pairs.tsv").display(),
+        twins.len()
     );
     Ok(())
 }
 
+/// The words of the `groups` commonest groups of words that differ only in
+/// apostrophes, with and without ("its", "it's"; "were", "we're"): commonest
+/// by how often their forms with an apostrophe follow another word.
+fn twin_words(
+    names: &[String],
+    suggestable: &[bool],
+    pairs: &HashMap<(u32, u32), u32>,
+    groups: usize,
+) -> std::collections::HashSet<u32> {
+    let apostrophe = |id: u32| names[id as usize].contains(is_apostrophe);
+    let mut used: HashMap<u32, u64> = HashMap::new();
+    for (&(_, n), &count) in pairs {
+        *used.entry(n).or_default() += u64::from(count);
+    }
+    let mut by_key: HashMap<Vec<char>, Vec<u32>> = HashMap::new();
+    for id in 1..names.len() as u32 {
+        if suggestable[id as usize] {
+            by_key
+                .entry(key_of(&names[id as usize]))
+                .or_default()
+                .push(id);
+        }
+    }
+    let mut twins: Vec<(u64, Vec<u32>)> = by_key
+        .into_values()
+        .filter(|ids| ids.iter().any(|&id| apostrophe(id)) && ids.iter().any(|&id| !apostrophe(id)))
+        .map(|ids| {
+            let use_of = ids
+                .iter()
+                .filter(|&&id| apostrophe(id))
+                .map(|id| used.get(id).copied().unwrap_or(0))
+                .sum();
+            (use_of, ids)
+        })
+        .filter(|(use_of, _)| *use_of > 0)
+        .collect();
+    twins.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    twins
+        .into_iter()
+        .take(groups)
+        .flat_map(|(_, ids)| ids)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::tokens;
+    use super::{tokens, twin_words};
+    use std::collections::HashMap;
+
+    #[test]
+    fn twins_are_the_commonest_words_also_spelled_with_an_apostrophe() {
+        let names: Vec<String> = [
+            "<s>", "its", "it's", "were", "we're", "well", "we'll", "cats", "cat's", "toms",
+        ]
+        .iter()
+        .map(|w| w.to_string())
+        .collect();
+        let suggestable = vec![true; names.len()];
+        // it's: 9, we're: 5, we'll: 1, cat's: 0 times after a word.
+        let pairs: HashMap<(u32, u32), u32> = [
+            ((0, 2), 9),
+            ((0, 4), 5),
+            ((0, 6), 1),
+            ((0, 3), 50),
+            ((0, 7), 3),
+        ]
+        .into_iter()
+        .collect();
+        let mut two: Vec<u32> = twin_words(&names, &suggestable, &pairs, 2)
+            .into_iter()
+            .collect();
+        two.sort();
+        assert_eq!(two, vec![1, 2, 3, 4]);
+        assert!(twin_words(&names, &suggestable, &pairs, 0).is_empty());
+        // A group none of whose apostrophe forms is used is never one.
+        assert_eq!(twin_words(&names, &suggestable, &pairs, 9).len(), 6);
+    }
 
     #[test]
     fn sentences_split_into_words_and_gaps() {

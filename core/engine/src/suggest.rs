@@ -32,10 +32,11 @@
 //! Three cases go beyond one word with slips in it. A word typed without its
 //! apostrophe ("hes", "theres") is that word before it is a commoner one
 //! with a letter too many. A word that is also another word with an
-//! apostrophe ("its", "it's") is changed only where the pairs know the word
-//! before it with the one and not with the other. And two words the pairs
-//! have one after the other, typed without the space between them or with a
-//! letter key hit in its place ("inthe", "inbthe"), get their space.
+//! apostrophe ("its", "it's") is changed where the pairs have the word before
+//! it with that one and not with the typed one, or with both and that one far
+//! likelier. And two words the pairs have one after the other, typed without
+//! the space between them or with a letter key hit in its place ("inthe",
+//! "inbthe"), get their space.
 
 use std::collections::HashMap;
 
@@ -74,6 +75,10 @@ pub struct Params {
     /// contractions far below their real use: without this, "he" with an
     /// extra letter outranks "he's".
     pub apostrophe: f32,
+    /// How much likelier, in nats, a word with an apostrophe must be after
+    /// the word before than the word typed, which is also a word, when the
+    /// pairs have both ("we're" for "were" after "think", not after "they").
+    pub apostrophe_margin: f32,
     /// The space between two words was not typed ("inthe").
     pub missed_space: f32,
     /// A letter typed where the space was meant ("inbthe") is read as the
@@ -132,6 +137,9 @@ impl Default for Params {
             completion_char: 0.4,
             accent: 0.5,
             apostrophe: 4.0,
+            // Three times as likely: put back 92% of held-out "we're", "it's",
+            // "let's", "I'd" typed without it, changed 3% of their twins.
+            apostrophe_margin: 1.1,
             missed_space: 1.5,
             space_slip_max: 2.0,
             split_margin: 2.0,
@@ -158,6 +166,8 @@ const CORRECTIONS_KEPT: usize = 8;
 const COMPLETIONS_KEPT: usize = 8;
 /// Predictions below this many fall back to the most frequent words.
 const TOP_WORDS_PENALTY: f32 = 3.0;
+/// Followers of the word before that predictions choose from.
+const PREDICTION_FOLLOWERS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -452,7 +462,11 @@ fn pair_log_probability(dict: &Dictionary, context: &Context, word_lower: &str) 
         None => return None,
     };
     dict.followers(node)
-        .find(|(w, _)| w.to_lowercase() == word_lower)
+        .find(|(w, _)| {
+            w.chars()
+                .flat_map(char::to_lowercase)
+                .eq(word_lower.chars())
+        })
         .map(|(_, logp)| logp)
 }
 
@@ -877,20 +891,25 @@ pub fn decode(
         // than English has "is't".
         Some(text::apply_case(&variant, case, turkic)).filter(|v| *v != typed)
     } else if outcome.typed_is_word {
-        // "its" for "it's": both are words. The typed one is changed only
-        // where the pairs have the form with the apostrophe after the word
-        // before, and do not have the typed one there. Only to a word of the
-        // language being typed: German "im" at a sentence start is no
-        // English "I'm".
-        let follows = |word: &str| {
+        // "its" for "it's", "were" for "we're": both are words. The typed one
+        // is changed where the pairs have the form with the apostrophe after
+        // the word before and not the typed one, or both and that form
+        // `apostrophe_margin` likelier. The user's own pairs decide first.
+        // Only to a word of the language being typed: German "im" at a
+        // sentence start is no English "I'm".
+        let after = |word: &str| {
             let lower = word.to_lowercase();
             sources
                 .iter()
-                .any(|s| pair_log_probability(s.dictionary, context, &lower).is_some())
-                || context
-                    .user_followers
-                    .iter()
-                    .any(|(w, _)| w.to_lowercase() == lower)
+                .filter_map(|s| pair_log_probability(s.dictionary, context, &lower))
+                .reduce(f32::max)
+        };
+        let users = |word: &str| {
+            let lower = word.to_lowercase();
+            context
+                .user_followers
+                .iter()
+                .any(|(w, _)| w.to_lowercase() == lower)
         };
         corrections
             .iter()
@@ -899,7 +918,19 @@ pub fn decode(
                 c.text.contains(text::is_apostrophe) && !typed.contains(text::is_apostrophe)
             })
             .filter(|c| spelled_so(primary.dictionary, &key, &c.text))
-            .find(|c| follows(&c.text) && !follows(&typed))
+            .find(|c| {
+                if users(&typed) {
+                    return false;
+                }
+                if users(&c.text) {
+                    return true;
+                }
+                match (after(&c.text), after(&typed)) {
+                    (Some(_), None) => true,
+                    (Some(with), Some(without)) => with - without >= p.apostrophe_margin,
+                    _ => false,
+                }
+            })
             .map(|c| c.text.clone())
     } else if !all_typed_known {
         None
@@ -972,7 +1003,8 @@ pub fn predict(
             None => None,
         };
         if let Some(node) = node {
-            for (word, logp) in source.dictionary.followers(node) {
+            // Likeliest first: the rest is never among the predictions shown.
+            for (word, logp) in source.dictionary.followers(node).take(PREDICTION_FOLLOWERS) {
                 add(&mut scores, word, logp + source.bonus);
             }
         }
@@ -1157,6 +1189,49 @@ pub(crate) mod tests {
     fn a_neighboring_key_is_corrected() {
         // r is next to e.
         assert_eq!(run("thr").autocorrect.as_deref(), Some("the"));
+    }
+
+    #[test]
+    fn the_word_before_decides_between_a_word_and_its_twin_with_an_apostrophe() {
+        let words = format!("{}think\t150\nso\t150\n", crate::dictionary::tests::WORDS);
+        let pairs = "think\twe're\t10\nthink\twere\t1\nthink\t*\t20\n\
+            they\twere\t10\nthey\twe're\t1\nthey\t*\t20\n\
+            so\twe're\t4\nso\twere\t2\nso\t*\t20\n\
+            hello\twe're\t3\nhello\t*\t20\n";
+        let list = WordList::parse(&words, "", "locale\ten-US\n")
+            .unwrap()
+            .with_pairs(pairs)
+            .unwrap();
+        let setup = Setup::new(&[build(&list).unwrap()]);
+        let after = |previous: &str, user_followers: Vec<(String, f32)>| {
+            let presses = taps("were");
+            let context = Context {
+                previous: Some(previous.into()),
+                user_followers,
+                ..Context::default()
+            };
+            let request = Request {
+                presses: &presses,
+                context: &context,
+                autocorrect: true,
+                block_offensive: true,
+                max_results: 5,
+            };
+            decode(&setup.sources(&[0.0]), &small_params(), &request, |_| false).autocorrect
+        };
+        // Ten times as likely after "think"; after "they" the typed word is.
+        assert_eq!(after("think", vec![]).as_deref(), Some("we're"));
+        assert_eq!(after("they", vec![]), None);
+        // Twice as likely is not enough.
+        assert_eq!(after("so", vec![]), None);
+        // Only the form with the apostrophe follows "hello".
+        assert_eq!(after("hello", vec![]).as_deref(), Some("we're"));
+        // The user's own pairs decide first.
+        assert_eq!(after("think", vec![("were".into(), -1.0)]), None);
+        assert_eq!(
+            after("so", vec![("we're".into(), -1.0)]).as_deref(),
+            Some("we're")
+        );
     }
 
     #[test]

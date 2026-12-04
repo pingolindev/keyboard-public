@@ -44,8 +44,8 @@ android {
         applicationId = "com.pingolin.keyboard"
         minSdk = minSdkLevel
         targetSdk = 36
-        versionCode = 19
-        versionName = "0.2.10"
+        versionCode = 20
+        versionName = "0.2.11"
         ndk { abiFilters += engineAbis }
     }
 

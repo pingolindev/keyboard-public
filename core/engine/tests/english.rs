@@ -229,6 +229,31 @@ fn the_word_before_tells_its_from_it_s() {
 }
 
 #[test]
+fn the_word_before_tells_a_contraction_from_its_twin() {
+    // The pairs have both after the word before, the form with the
+    // apostrophe at least three times as often.
+    for (previous, typed, want) in [
+        ("think", "were", "we're"),
+        ("think", "well", "we'll"),
+        ("think", "id", "I'd"),
+        ("hope", "hell", "he'll"),
+        // And the other way round.
+        ("they", "were", "were"),
+        ("so", "well", "well"),
+        ("of", "its", "its"),
+    ] {
+        assert_eq!(
+            commit_after(Some(previous), typed, false),
+            want,
+            "{previous} {typed}"
+        );
+    }
+    for (typed, want) in [("Lets", "Let's"), ("Id", "I'd"), ("Well", "Well")] {
+        assert_eq!(commit_after(None, typed, true), want, "{typed}");
+    }
+}
+
+#[test]
 fn a_missed_space_is_put_back() {
     for (typed, want) in [
         ("inthe", "in the"),
@@ -242,6 +267,11 @@ fn a_missed_space_is_put_back() {
         ("thankyou", "thank you"),
         ("alittle", "a little"),
         ("isa", "is a"),
+        // Beyond the 16 commonest words after "I": once "love", "saw".
+        ("ilove", "I love"),
+        ("isaw", "I saw"),
+        ("ifeel", "I feel"),
+        ("igot", "I got"),
     ] {
         assert_eq!(commit_after(None, typed, false), want, "{typed}");
     }

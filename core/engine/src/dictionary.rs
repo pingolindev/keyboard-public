@@ -81,8 +81,10 @@ const MAX_BLOB: usize = 1 << 26;
 const FLAG_SPELLED: u8 = 0x80;
 /// Additive smoothing of the new-word letter bigrams.
 const OOV_SMOOTHING: f64 = 0.5;
-/// Next words kept per previous word.
-pub const MAX_PAIRS_PER_SOURCE: usize = 16;
+/// Next words a previous word may have. How many it gets is up to the word
+/// pairs (`dictc import-pairs --followers`); files up to 0.2.10 had 16 at
+/// most, and the keyboards of then refuse more.
+pub const MAX_PAIRS_PER_SOURCE: usize = 255;
 /// Pair costs are -ln p in steps of 1/8.
 const PAIR_COST_SCALE: f32 = 8.0;
 

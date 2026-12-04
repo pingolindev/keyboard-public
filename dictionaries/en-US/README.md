@@ -30,5 +30,5 @@ bunzip2 -k eng_sentences.tsv.bz2
 cd core
 cargo run --release -p pingolin-keyboard-dictc -- import-aosp en_US_wordlist.combined ../dictionaries/en-US
 cargo run --release -p pingolin-keyboard-dictc -- import-pairs eng_sentences.tsv ../dictionaries/en-US \
-    --exclude "Tom,Mary,Tom's,Mary's,Том,Мэри,Мери,Τομ,Μαίρη,תום,מרי"
+    --exclude "Tom,Mary,Tom's,Mary's,Том,Мэри,Мери,Τομ,Μαίρη,תום,מרי" --followers 64 --twins 16
 ```
