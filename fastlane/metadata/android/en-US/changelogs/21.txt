@@ -1,0 +1,1 @@
+Autocorrect now adds apostrophes even in phrases you had typed without them before ("I think were going" becomes "I think we're going").

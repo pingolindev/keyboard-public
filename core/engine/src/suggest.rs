@@ -894,9 +894,12 @@ pub fn decode(
         // "its" for "it's", "were" for "we're": both are words. The typed one
         // is changed where the pairs have the form with the apostrophe after
         // the word before and not the typed one, or both and that form
-        // `apostrophe_margin` likelier. The user's own pairs decide first.
-        // Only to a word of the language being typed: German "im" at a
-        // sentence start is no English "I'm".
+        // `apostrophe_margin` likelier; also where the user's own pairs have
+        // that form there at least as often as the typed one. Their pairs with
+        // the typed one count for nothing: a word typed without its
+        // apostrophe before this was learned so too. Delete right after a
+        // change keeps the word as typed. Only to a word of the language
+        // being typed: German "im" at a sentence start is no English "I'm".
         let after = |word: &str| {
             let lower = word.to_lowercase();
             sources
@@ -909,7 +912,9 @@ pub fn decode(
             context
                 .user_followers
                 .iter()
-                .any(|(w, _)| w.to_lowercase() == lower)
+                .filter(|(w, _)| w.to_lowercase() == lower)
+                .map(|(_, logp)| *logp)
+                .reduce(f32::max)
         };
         corrections
             .iter()
@@ -919,10 +924,9 @@ pub fn decode(
             })
             .filter(|c| spelled_so(primary.dictionary, &key, &c.text))
             .find(|c| {
-                if users(&typed) {
-                    return false;
-                }
-                if users(&c.text) {
+                if let Some(with) = users(&c.text)
+                    && users(&typed).is_none_or(|without| with >= without)
+                {
                     return true;
                 }
                 match (after(&c.text), after(&typed)) {
@@ -1226,11 +1230,24 @@ pub(crate) mod tests {
         assert_eq!(after("so", vec![]), None);
         // Only the form with the apostrophe follows "hello".
         assert_eq!(after("hello", vec![]).as_deref(), Some("we're"));
-        // The user's own pairs decide first.
-        assert_eq!(after("think", vec![("were".into(), -1.0)]), None);
+        // The user's own pairs with the typed word count for nothing: it was
+        // learned so while the keyboard left it.
+        assert_eq!(
+            after("think", vec![("were".into(), -1.0)]).as_deref(),
+            Some("we're")
+        );
+        // With the form with the apostrophe, at least as often as the typed one.
         assert_eq!(
             after("so", vec![("we're".into(), -1.0)]).as_deref(),
             Some("we're")
+        );
+        assert_eq!(
+            after("so", vec![("we're".into(), -1.0), ("were".into(), -1.0)]).as_deref(),
+            Some("we're")
+        );
+        assert_eq!(
+            after("so", vec![("we're".into(), -3.0), ("were".into(), -1.0)]),
+            None
         );
     }
 
