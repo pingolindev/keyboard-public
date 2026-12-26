@@ -176,4 +176,18 @@ class FieldPolicyTest {
         assertFalse(FieldPolicy.asksIncognito(EditorInfo.IME_ACTION_GO))
         assertFalse(FieldPolicy.mayLearn(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING))
     }
+
+    @Test
+    fun speechGoesIntoTextButNotPasswordsOrNumbers() {
+        val text = InputType.TYPE_CLASS_TEXT
+        assertTrue(FieldPolicy.maySpeak(text))
+        assertTrue(FieldPolicy.maySpeak(text or InputType.TYPE_TEXT_VARIATION_URI))
+        assertTrue(FieldPolicy.maySpeak(text or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS))
+        for (password in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD, InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) {
+            assertFalse(FieldPolicy.maySpeak(text or password))
+        }
+        assertFalse(FieldPolicy.maySpeak(InputType.TYPE_CLASS_NUMBER))
+        assertFalse(FieldPolicy.maySpeak(InputType.TYPE_CLASS_PHONE))
+        assertFalse(FieldPolicy.maySpeak(InputType.TYPE_NULL))
+    }
 }

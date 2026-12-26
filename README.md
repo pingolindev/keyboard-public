@@ -6,7 +6,7 @@ at an early stage.
 - Suggestions, autocorrect and next-word predictions in 23 languages
 - Emoji, with search in 23 languages
 - Glide typing
-- Voice typing, done on the phone by whisper.cpp
+- Voice typing, done on the phone by whisper.cpp: words show while you speak
 - Incognito mode, on by itself where an app asks for it
 - A text editing panel, and terminal keys for ssh
 - Clipboard history
@@ -51,6 +51,7 @@ Then:
 - `emoji/`: emoji names and search words, from Unicode
 - `licenses/`: the pages of the app's Licenses screen
 - `scripts/`: the checks a release has to pass
+- `voice/`: the script that makes the voice model for European languages
 
 ## Licenses
 

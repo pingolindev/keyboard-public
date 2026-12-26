@@ -10,6 +10,7 @@
 //! Android); the Rust API is public too, for tools and other keyboards.
 
 mod api;
+pub mod dictation;
 pub mod dictionary;
 pub mod emoji;
 pub mod glide;
@@ -25,6 +26,7 @@ pub use api::{
     Candidate, CandidateKind, Dictionary, DictionaryError, GlideOptions, ImportSummary,
     PredictOptions, SuggestOptions, Suggester, Suggestions, Tap, UserModel, UserModelError,
 };
+pub use dictation::{Dictation, DictationPart, SoundLevel};
 pub use emoji::{Emoji, EmojiError, EmojiIndex};
 pub use layout::{
     EditCommand, FieldKind, Key, KeyAction, KeyboardLayout, ModifierKey, builtin_layout,

@@ -23,7 +23,8 @@ import org.gradle.process.ExecOperations
 
 /**
  * Compiles the Rust engine for each Android ABI with cargo-ndk, in the jniLibs
- * layout (`<abi>/lib<name>.so`).
+ * layout (`<abi>/lib<name>.so`, or `lib<name><suffix>.so` for a second build
+ * beside the first).
  */
 abstract class CargoNdkTask @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
     /** The Cargo workspace (`core/`). Changes are tracked through [sources]. */
@@ -48,6 +49,10 @@ abstract class CargoNdkTask @Inject constructor(private val exec: ExecOperations
     @get:Input
     abstract val features: ListProperty<String>
 
+    /** Added to the library's name. */
+    @get:Input
+    abstract val suffix: Property<String>
+
     /** The NDK to use. Without it, cargo-ndk looks for one itself. */
     @get:Input
     @get:Optional
@@ -55,6 +60,10 @@ abstract class CargoNdkTask @Inject constructor(private val exec: ExecOperations
 
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
+
+    init {
+        suffix.convention("")
+    }
 
     @TaskAction
     fun build() {
@@ -74,8 +83,14 @@ abstract class CargoNdkTask @Inject constructor(private val exec: ExecOperations
             args(cargoArgs)
             ndkPath.orNull?.let { environment("ANDROID_NDK_HOME", it) }
         }
-        val missing = abis.get().filter { abi -> File(out, abi).listFiles().orEmpty().none { it.extension == "so" } }
+        val libraries = abis.get().associateWith { abi -> File(out, abi).listFiles().orEmpty().filter { it.extension == "so" } }
+        val missing = libraries.filterValues { it.isEmpty() }.keys
         check(missing.isEmpty()) { "cargo-ndk succeeded but produced no library for $missing in $out" }
+        if (suffix.get().isEmpty()) return
+        for (library in libraries.values.flatten()) {
+            val renamed = File(library.parentFile, "${library.nameWithoutExtension}${suffix.get()}.so")
+            check(library.renameTo(renamed)) { "cannot rename $library" }
+        }
     }
 }
 

@@ -52,8 +52,26 @@
     <string name="voice_remove">Remove the voice model</string>
     <string name="voice_installed">Voice model: %1$s</string>
     <string name="voice_none">No voice model.</string>
-    <string name="voice_added">%1$s added.</string>
     <string name="voice_not_official">This is not an official voice model.</string>
+    <string name="voice_no_space">There is not enough space on the phone.</string>
+    <string name="voice_choose">Choose a voice model</string>
+    <!-- A model of many languages: the user's own, and how many others. -->
+    <string name="voice_languages">%1$s and %2$d more</string>
+    <!-- Under the first model, with its size. -->
+    <string name="voice_recommended">Recommended, %1$s</string>
+    <!-- One of these shows over the browser as it starts the download. -->
+    <string name="voice_download_hint">When it is downloaded, tap the microphone on the keyboard.</string>
+    <string name="voice_download_hint_open">When it is downloaded, open it.</string>
+    <!-- The name of a file the browser is still downloading. -->
+    <string name="voice_not_yet">%1$s is not in your downloads yet.</string>
+    <string name="voice_open_download">Open a downloaded file</string>
+    <!-- Shows over the file picker: the name of a file. -->
+    <string name="voice_pick_hint">Tap %1$s to add it.</string>
+    <string name="voice_added">The voice model was added.</string>
+    <string name="voice_ready">Voice typing is ready</string>
+    <string name="voice_ready_hint">Tap the microphone on the keyboard to speak.</string>
+    <string name="voice_delete_download">Delete the download</string>
+    <string name="no_browser">No browser found.</string>
 
     <string name="clipboard_title">Clipboard</string>
     <string name="setting_keep_clipboard">Keep clipboard history</string>
@@ -108,13 +126,11 @@
     <string name="voice_writing">Writing</string>
     <string name="voice_nothing">Nothing heard.</string>
     <string name="voice_failed">That did not work.</string>
-    <string name="voice_no_model">No voice model yet.</string>
+    <string name="voice_no_language">The voice model does not know this language.</string>
     <string name="voice_no_mic">Voice typing needs the microphone.</string>
     <string name="voice_locked">Unlock the phone first.</string>
     <string name="voice_stop">Stop</string>
     <string name="voice_again">Try again</string>
-    <string name="voice_set_up">Set up</string>
-    <string name="voice_allow">Allow microphone</string>
     <string name="clipboard_empty">Copied text shows here.</string>
     <string name="clipboard_clear">Clear</string>
     <string name="clipboard_pin">Pin</string>

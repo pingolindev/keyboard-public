@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Pingolin LLC
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Voice typing: whisper.cpp turns 16 kHz mono samples into text. Built with
-//! the `voice` feature. Without it every model fails to open with
-//! [`VoiceError::Unavailable`], so the bindings are the same either way.
+//! Voice models: whisper.cpp turns 16 kHz mono samples into text, with a
+//! Whisper or a Parakeet model. Built with the `voice` feature. Without it
+//! every model fails to open with [`VoiceError::Unavailable`], so the bindings
+//! are the same either way. [`crate::dictation`] is what apps use them with.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 /// Longest audio taken at once: two minutes.
@@ -70,32 +72,20 @@ impl VoiceModel {
     pub fn is_multilingual(&self) -> bool {
         self.multilingual
     }
-
-    /// The text spoken in `pcm`: 16 kHz mono 16-bit samples, little-endian
-    /// (what Android records). `language`: a whisper language code ("en",
-    /// "de"), or None to detect it.
-    pub fn transcribe_pcm16(
-        &self,
-        pcm: Vec<u8>,
-        language: Option<String>,
-        threads: u32,
-    ) -> Result<String, VoiceError> {
-        let samples: Vec<f32> = pcm
-            .chunks_exact(2)
-            .take(MAX_SAMPLES)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
-            .collect();
-        self.transcribe(samples, language, threads)
-    }
 }
 
 impl VoiceModel {
-    /// The same for samples already in -1..1.
-    pub fn transcribe(
+    /// The text spoken in `samples`, 16 kHz mono in -1..1. `language`: a
+    /// whisper language code ("en", "de"), or None to detect it. `fit`: a
+    /// Whisper model hears only the samples, not filled up to 30 seconds with
+    /// silence; for models trained for it. Setting `stop` ends the work early.
+    pub fn write_down(
         &self,
-        samples: Vec<f32>,
+        samples: &[f32],
         language: Option<String>,
         threads: u32,
+        fit: bool,
+        stop: &AtomicBool,
     ) -> Result<String, VoiceError> {
         if samples.is_empty() {
             return Ok(String::new());
@@ -107,11 +97,14 @@ impl VoiceModel {
             Some("en".to_owned())
         };
         let mut handle = self.inner.lock().map_err(|_| VoiceError::Failed)?;
+        let threads = threads.clamp(1, 8);
         let text = imp::transcribe(
             &mut handle,
             samples,
             language.as_deref(),
-            threads.clamp(1, 8),
+            threads,
+            fit,
+            stop,
         )?;
         Ok(text.trim().to_owned())
     }
@@ -121,7 +114,8 @@ impl VoiceModel {
 mod imp {
     use super::VoiceError;
     use std::ffi::{CStr, CString};
-    use std::os::raw::{c_char, c_float, c_int};
+    use std::os::raw::{c_char, c_float, c_int, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[repr(C)]
     pub struct PkVoice {
@@ -137,6 +131,9 @@ mod imp {
             n: c_int,
             language: *const c_char,
             threads: c_int,
+            fit: c_int,
+            stop: extern "C" fn(*mut c_void) -> bool,
+            asked: *mut c_void,
         ) -> *mut c_char;
         fn pk_voice_free_text(text: *mut c_char);
         fn pk_voice_close(voice: *mut PkVoice);
@@ -171,18 +168,25 @@ mod imp {
         unsafe { pk_voice_is_multilingual(handle.0) != 0 }
     }
 
+    extern "C" fn stopped(asked: *mut c_void) -> bool {
+        // SAFETY: `asked` is the AtomicBool that transcribe borrows for the whole call.
+        unsafe { &*asked.cast::<AtomicBool>() }.load(Ordering::Relaxed)
+    }
+
     pub fn transcribe(
         handle: &mut Handle,
         samples: &[f32],
         language: Option<&str>,
         threads: u32,
+        fit: bool,
+        stop: &AtomicBool,
     ) -> Result<String, VoiceError> {
         let language = language
             .map(CString::new)
             .transpose()
             .map_err(|_| VoiceError::Failed)?;
         let n = c_int::try_from(samples.len()).map_err(|_| VoiceError::Failed)?;
-        // SAFETY: the samples outlive the call; the result is freed below.
+        // SAFETY: the samples and `stop` outlive the call; the result is freed below.
         let text = unsafe {
             pk_voice_transcribe(
                 handle.0,
@@ -190,6 +194,9 @@ mod imp {
                 n,
                 language.as_ref().map_or(std::ptr::null(), |l| l.as_ptr()),
                 threads as c_int,
+                c_int::from(fit),
+                stopped,
+                std::ptr::from_ref(stop).cast_mut().cast(),
             )
         };
         if text.is_null() {
@@ -207,7 +214,7 @@ mod imp {
 
 #[cfg(not(feature = "voice"))]
 mod imp {
-    use super::VoiceError;
+    use super::{AtomicBool, VoiceError};
 
     pub struct Handle;
 
@@ -224,6 +231,8 @@ mod imp {
         _samples: &[f32],
         _language: Option<&str>,
         _threads: u32,
+        _fit: bool,
+        _stop: &AtomicBool,
     ) -> Result<String, VoiceError> {
         Err(VoiceError::Unavailable)
     }
@@ -290,7 +299,7 @@ mod tests {
         let samples = crate::voice::read_wav(&std::fs::read(wav).unwrap()).unwrap();
         let text = VoiceModel::open(model)
             .unwrap()
-            .transcribe(samples, Some("en".into()), 4)
+            .write_down(&samples, None, 4, false, &AtomicBool::new(false))
             .unwrap();
         assert!(!text.is_empty());
     }

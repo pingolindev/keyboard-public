@@ -3,7 +3,7 @@ Pingolin Keyboard is an open source keyboard with no internet access. It cannot 
 • Suggestions, autocorrect and next-word predictions in 23 languages
 • Emoji, with search and skin tones
 • Glide typing
-• Voice typing on your phone, with a voice model you download once
+• Voice typing on your phone: words show while you speak
 • Clipboard history, a text editing panel and terminal keys
 • Password manager suggestions above the keys, on Android 11 and later
 • Incognito mode, on by itself where an app asks for it

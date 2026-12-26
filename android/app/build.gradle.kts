@@ -44,8 +44,8 @@ android {
         applicationId = "com.pingolin.keyboard"
         minSdk = minSdkLevel
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.2.13"
+        versionCode = 23
+        versionName = "0.2.14"
         ndk { abiFilters += engineAbis }
     }
 
@@ -117,6 +117,23 @@ val engineJniLibs = tasks.register<CargoNdkTask>("buildEngineJniLibs") {
     outputDir.set(layout.buildDirectory.dir("generated/engine/jniLibs"))
 }
 
+// The engine again for 64-bit phones with dot product instructions, which run the
+// largest voice model three times as fast. EngineLibrary.kt picks the one to load.
+val engineDotprodJniLibs = tasks.register<CargoNdkTask>("buildEngineDotprodJniLibs") {
+    description = "Compiles the Rust engine for phones with dot product instructions."
+    workspaceDir.set(coreDir)
+    sources.from(engineSources)
+    crate.set(engineCrate)
+    features.set(listOf("voice-dotprod"))
+    suffix.set("_dotprod")
+    abis.set(listOf("arm64-v8a"))
+    platform.set(minSdkLevel)
+    ndkPath.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
+    outputDir.set(layout.buildDirectory.dir("generated/engine/dotprodJniLibs"))
+    // Both builds leave their library at the same path in Cargo's target folder.
+    mustRunAfter(engineJniLibs)
+}
+
 val engineBindings = tasks.register<UniffiBindingsTask>("generateEngineBindings") {
     description = "Generates the Kotlin bindings of the Rust engine."
     workspaceDir.set(coreDir)
@@ -157,6 +174,7 @@ androidComponents {
         variant.sources.assets?.addGeneratedSourceDirectory(emojiAssets, EmojiAssetsTask::outputDir)
         variant.sources.assets?.addGeneratedSourceDirectory(licenseAssets, LicenseAssetsTask::outputDir)
         variant.sources.jniLibs?.addGeneratedSourceDirectory(engineJniLibs, CargoNdkTask::outputDir)
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(engineDotprodJniLibs, CargoNdkTask::outputDir)
         variant.sources.kotlin?.addGeneratedSourceDirectory(engineBindings, UniffiBindingsTask::outputDir)
         variant.sources.assets?.addGeneratedSourceDirectory(dictionaryAssets, CompileDictionariesTask::outputDir)
 

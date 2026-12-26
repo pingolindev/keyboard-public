@@ -63,21 +63,26 @@ class KeyboardService : InputMethodService() {
             voicePanel?.setLevel(level)
         }
 
+        override fun onText(settled: String, open: String) {
+            if (settled.isNotEmpty() || open.isNotEmpty()) heard = true
+            if (!logic.onVoice(settled, open)) hideVoice()
+        }
+
         override fun onWriting() {
             voicePanel?.setState(VoicePanel.State.WRITING)
         }
 
-        override fun onText(text: String?) {
-            when {
-                text == null -> voicePanel?.setState(VoicePanel.State.FAILED)
-                text.isEmpty() -> voicePanel?.setState(VoicePanel.State.NOTHING)
-                else -> {
-                    logic.onVoice(text)
-                    hideVoice()
-                }
-            }
+        override fun onDone() {
+            if (heard) hideVoice() else voicePanel?.setState(VoicePanel.State.NOTHING)
+        }
+
+        override fun onFailed() {
+            voicePanel?.setState(VoicePanel.State.FAILED)
         }
     })
+
+    /** Voice typing has written something since it started. */
+    private var heard = false
     private lateinit var clipboard: ClipboardStore
     private val clipChanged = ClipboardManager.OnPrimaryClipChangedListener { recordClip() }
     private val shift = ShiftController()
@@ -140,12 +145,15 @@ class KeyboardService : InputMethodService() {
         clipboard.save()
         emojiStore.save()
         engine.save()
+        voice.close()
         super.onDestroy()
     }
 
     override fun onCreateInputView(): View {
+        // The voice panel goes away with the old view, so voice typing ends.
+        hideVoice()
         val keys = KeyboardView(this, ::onKey, engine::setKeys, ::nextLanguage, ::onGlide, ::onGlideMove, logic::onGlideCancel, ::deleteWord)
-        val suggestions = SuggestionStripView(this, ::onPick, ::onTool) { logic.onForget(it) }
+        val suggestions = SuggestionStripView(this, ::onPick, ::onTool, ::onMicrophone) { logic.onForget(it) }
         val passwords = AutofillBar(this, chipHeight())
         // A password manager's chips cover the words, not the tools button.
         val words = FrameLayout(this).apply {
@@ -283,7 +291,8 @@ class KeyboardService : InputMethodService() {
         super.onStartInputView(info, restarting)
         applyStyle()
         hideClipboard()
-        hideVoice()
+        // Some apps start the field anew after every change of its text: voice typing goes on, if it is the same field (below).
+        if (!voice.isRunning || !restarting || FieldPolicy.fieldKind(info.inputType) != fieldKind || !FieldPolicy.maySpeak(info.inputType)) hideVoice()
         val unlocked = isUnlocked()
         if (unlocked) {
             clipboard.load(settings.keepClipboard)
@@ -322,6 +331,7 @@ class KeyboardService : InputMethodService() {
             logic.resume(policy)
         }
         startValuesNew = false
+        if (voice.isRunning && !logic.keepsVoice()) hideVoice()
         keyboard?.setGlideEnabled(settings.glideTyping && policy.compose)
         applyFeedback()
         strip?.closeTools()
@@ -354,6 +364,8 @@ class KeyboardService : InputMethodService() {
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         logic.onSelectionUpdate(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        // The user tapped elsewhere in the text, or sent it: what is said no longer belongs there.
+        if (voice.isRunning && !logic.isSpeaking) hideVoice()
         // The keyboard's own edits had their capitals when they were made.
         if (logic.takeMoved()) updateAutoCaps()
     }
@@ -438,7 +450,6 @@ class KeyboardService : InputMethodService() {
                 hideVoice()
                 showClipboard()
             }
-            Tool.VOICE -> startVoice()
             Tool.SETTINGS -> {
                 hideVoice()
                 requestHideSelf(0)
@@ -478,55 +489,73 @@ class KeyboardService : InputMethodService() {
         keyboard?.visibility = View.VISIBLE
     }
 
-    /** Voice typing: the panel in place of the keys, listening at once when it can. */
-    private fun startVoice() {
-        val keys = keyboard ?: return
-        val panel = voicePanel ?: return
-        logic.finishWord()
-        hideClipboard()
-        panel.show(theme(), keys.height)
-        keys.visibility = View.GONE
-        listen()
+    /**
+     * The microphone on the strip: voice typing starts, or stops while it
+     * listens. Before its first use the user chooses a voice model and allows
+     * the microphone.
+     */
+    private fun onMicrophone() {
+        if (voice.isRunning) return voice.stop()
+        val model = if (isUnlocked()) VoiceModels.get(this).installed()?.first else null
+        val allowed = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        when {
+            (model == null || !allowed) && isLocked() -> showVoice(VoicePanel.State.LOCKED)
+            model == null || (!isLocked() && VoiceSetupActivity.arrived(this) != null) -> chooseVoiceModel()
+            !allowed -> startActivity(VoiceSetupActivity.askMicrophone(this))
+            else -> listen()
+        }
     }
 
+    private fun chooseVoiceModel() =
+        startActivity(VoiceSetupActivity.chooseModel(this, currentInputEditorInfo?.packageName, language()))
+
+    /** The keyboard's language now. */
+    private fun language(): String = active.firstOrNull()?.tag ?: Languages.FALLBACK
+
+    /** Listens at once, with the panel in place of the keys. */
     private fun listen() {
+        val (model, file) = VoiceModels.get(this).installed() ?: return hideVoice()
+        val tag = language()
+        if (!model.knows(tag)) return showVoice(VoicePanel.State.NO_LANGUAGE)
+        logic.onVoiceEnd()
+        logic.finishWord()
+        logic.onVoiceStart()
+        heard = false
+        showVoice(VoicePanel.State.LISTENING)
+        voice.start(file, model.live, VoiceModels.languageCode(tag))
+    }
+
+    private fun showVoice(state: VoicePanel.State) {
+        val keys = keyboard ?: return
         val panel = voicePanel ?: return
-        if (!isUnlocked()) return panel.setState(VoicePanel.State.LOCKED)
-        val (model, file) = VoiceModels.get(this).installed() ?: return panel.setState(VoicePanel.State.NO_MODEL)
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            return panel.setState(VoicePanel.State.NO_MIC)
-        }
-        val language = if (model.allLanguages) VoiceModels.whisperLanguage(active.firstOrNull()?.tag ?: Languages.FALLBACK) else "en"
-        panel.setState(VoicePanel.State.LISTENING)
-        voice.start(file, language)
+        hideClipboard()
+        hideEmoji()
+        if (panel.visibility != View.VISIBLE) panel.show(theme(), keys.height)
+        keys.visibility = View.GONE
+        panel.setState(state)
     }
 
     private fun onVoiceAction(state: VoicePanel.State) {
         when (state) {
             VoicePanel.State.LISTENING -> voice.stop()
             VoicePanel.State.NOTHING, VoicePanel.State.FAILED -> listen()
-            VoicePanel.State.NO_MODEL -> openSetup(askMic = false)
-            VoicePanel.State.NO_MIC -> openSetup(askMic = true)
+            VoicePanel.State.NO_LANGUAGE -> {
+                hideVoice()
+                chooseVoiceModel()
+            }
             VoicePanel.State.WRITING, VoicePanel.State.LOCKED -> Unit
         }
     }
 
-    private fun openSetup(askMic: Boolean) {
-        hideVoice()
-        requestHideSelf(0)
-        startActivity(
-            Intent(this, SetupActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                .putExtra(SetupActivity.EXTRA_ASK_MIC, askMic),
-        )
-    }
-
+    /** Back to the keys. What was written stays. */
     private fun hideVoice() {
         voice.cancel()
+        logic.onVoiceEnd()
         val panel = voicePanel ?: return
         if (panel.visibility == View.GONE) return
         panel.visibility = View.GONE
         keyboard?.visibility = View.VISIBLE
+        updateAutoCaps()
     }
 
     private fun paste(text: String) {
@@ -538,8 +567,9 @@ class KeyboardService : InputMethodService() {
     private fun appIncognito(info: EditorInfo?): Boolean =
         info != null && settings.autoIncognito && FieldPolicy.asksIncognito(info.imeOptions)
 
-    /** The strip's incognito mark and switched-on tools. */
+    /** The strip's incognito mark, microphone and switched-on tools. */
     private fun updateStrip() {
+        strip?.setMicrophone(currentInputEditorInfo?.let { FieldPolicy.maySpeak(it.inputType) } ?: false)
         strip?.setIncognito(settings.incognito || appIncognito(currentInputEditorInfo))
         strip?.setChecked(
             buildSet {

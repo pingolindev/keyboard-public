@@ -18,6 +18,8 @@ crate-type = ["cdylib", "lib"]
 [features]
 # Offline voice typing: compiles whisper.cpp (vendored in whisper/, MIT).
 voice = []
+# The same for 64-bit ARM phones with dot product instructions (see build.rs).
+voice-dotprod = ["voice"]
 
 [dependencies]
 uniffi = { workspace = true }
@@ -30,4 +32,8 @@ cc = { version = "1", features = ["parallel"] }
 
 [[example]]
 name = "transcribe"
+required-features = ["voice"]
+
+[[example]]
+name = "dictate"
 required-features = ["voice"]

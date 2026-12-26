@@ -10,118 +10,153 @@ import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.pingolin.keyboard.engine.Dictation
 import com.pingolin.keyboard.engine.VoiceModel
-import java.io.ByteArrayOutputStream
 import java.io.File
-import kotlin.math.sqrt
+import java.io.IOException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
- * Records speech and turns it into text on the phone. Audio stays in memory
- * and is dropped once transcribed. Recording stops on [stop], after a pause in
- * speech, or after two minutes. Callbacks come on the main thread.
+ * Records speech and turns it into text on the phone. Sound stays in memory and
+ * is dropped once written down. Recording stops on [stop], after a pause in
+ * speech, or after ten minutes (two with a model that is not live). The
+ * engine's Dictation decides what to write and when. Its two threads are here.
+ * Callbacks come on the main thread.
  */
 class VoiceInput(private val listener: Listener) {
     interface Listener {
         /** Loudness, 0 to 1, a few times a second while listening. */
         fun onLevel(level: Float)
 
+        /** New text: [settled] stays, [open] is what the user is saying, until the next text replaces it. */
+        fun onText(settled: String, open: String)
+
+        /** Recording has stopped; the rest of the text is on its way. */
         fun onWriting()
 
-        /** The text, or null if it failed. Empty when nothing was said. */
-        fun onText(text: String?)
+        /** All is written. */
+        fun onDone()
+
+        fun onFailed()
+    }
+
+    /** One dictation. A cancelled one says nothing more. */
+    private class Session(val live: Boolean) {
+        val dictation = Dictation(live)
+
+        @Volatile var stopped = false
+
+        /** The microphone did not work. */
+        @Volatile var deaf = false
+
+        @Volatile var cancelled = false
     }
 
     private val main = Handler(Looper.getMainLooper())
-    @Volatile private var stopped = false
-    @Volatile private var cancelled = false
-    private var thread: Thread? = null
+    private var session: Session? = null
 
-    val isRunning: Boolean get() = thread?.isAlive == true
+    /** Dictations are written down one after the other: there is one model. */
+    private val writer = Executors.newSingleThreadScheduledExecutor { Thread(it, "voice-text") }
 
-    /** Starts listening. The caller has checked the microphone permission. */
-    fun start(model: File, language: String?) {
-        if (isRunning) return
-        stopped = false
-        cancelled = false
-        thread = Thread({ run(model, language) }, "voice").apply { start() }
+    /** The model and its file, kept a little while for the next dictation. Only [writer] touches it. */
+    private var loaded: Pair<File, VoiceModel>? = null
+    private var uses = 0
+
+    val isRunning: Boolean get() = session != null
+
+    /** Starts listening. The caller has checked the microphone permission. [language]: a code, or null to detect it. */
+    fun start(model: File, live: Boolean, language: String?) {
+        cancel()
+        val s = Session(live)
+        session = s
+        Thread({ record(s) }, "voice").start()
+        writer.execute { write(s, model, language) }
     }
 
-    /** Stops listening and writes what was said. */
+    /** Stops listening and writes the rest of what was said. */
     fun stop() {
-        stopped = true
+        session?.stopped = true
     }
 
-    /** Stops without writing anything. */
+    /** Stops without writing anything more. */
     fun cancel() {
-        cancelled = true
-        stopped = true
+        val s = session ?: return
+        session = null
+        s.cancelled = true
+        s.stopped = true
+        s.dictation.cancel()
+    }
+
+    /** The keyboard goes away. */
+    fun close() {
+        cancel()
+        writer.execute(::unload)
+        writer.shutdown()
+    }
+
+    private fun write(s: Session, file: File, language: String?) {
+        try {
+            // Loads while the user starts to speak: the sound waits in the dictation.
+            val model = model(file)
+            while (!s.cancelled && !s.deaf) {
+                val part = s.dictation.nextPart(model, language, THREADS)
+                post(s) { listener.onText(clean(part.settled), clean(part.open)) }
+                if (part.last) break
+            }
+            if (!s.deaf) finish(s) { listener.onDone() }
+        } catch (e: Exception) {
+            Log.w(TAG, "voice typing failed: ${e.javaClass.simpleName}")
+            finish(s) { listener.onFailed() }
+        }
+        val use = ++uses
+        if (!writer.isShutdown) writer.schedule({ if (use == uses) unload() }, KEEP_SECONDS, TimeUnit.SECONDS)
+    }
+
+    private fun model(file: File): VoiceModel {
+        loaded?.let { (from, model) -> if (from == file) return model }
+        unload()
+        return VoiceModel.open(file.absolutePath).also { loaded = file to it }
+    }
+
+    private fun unload() {
+        loaded?.second?.destroy()
+        loaded = null
     }
 
     @SuppressLint("MissingPermission") // checked by the caller before start()
-    private fun run(model: File, language: String?) {
-        val recording = record() ?: return post { listener.onText(null) }
-        if (cancelled) return
-        // Nothing loud enough to be speech: whisper would invent words.
-        if (!recording.heard) return post { listener.onText("") }
-        val pcm = recording.pcm
-        post { listener.onWriting() }
-        val text = try {
-            val voice = VoiceModel.open(model.absolutePath)
-            try {
-                voice.transcribePcm16(pcm, language, THREADS.toUInt())
-            } finally {
-                voice.destroy()
-            }
+    private fun record(s: Session) {
+        val recorder = try {
+            val minimum = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minimum, BYTES_A_SECOND / 2))
         } catch (e: Exception) {
-            Log.w(TAG, "voice typing failed: ${e.javaClass.simpleName}")
             null
         }
-        if (!cancelled) post { listener.onText(text?.let(::clean)) }
-    }
-
-    private class Recording(val pcm: ByteArray, val heard: Boolean)
-
-    @SuppressLint("MissingPermission")
-    private fun record(): Recording? {
-        val minimum = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        if (minimum <= 0) return null
-        val recorder = try {
-            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minimum, RATE / 5 * 2))
-        } catch (e: Exception) {
-            return null
+        if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder?.release()
+            return microphoneFailed(s)
         }
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            return null
-        }
-        val out = ByteArrayOutputStream()
-        val chunk = ShortArray(RATE / 10) // 100 ms
-        val bytes = ByteArray(chunk.size * 2)
-        var heard = false
-        var quietMs = 0
         try {
             recorder.startRecording()
-            while (!stopped && out.size() < MAX_BYTES) {
+            val chunk = ByteArray(BYTES_A_SECOND / 10)
+            var bytes = 0
+            // The last word may end just after the tap on Stop.
+            var rest = 3
+            val most = if (s.live) MAX_BYTES else MAX_BYTES_AT_ONCE
+            while (bytes < most && !s.cancelled) {
+                if (s.stopped && rest-- == 0) break
                 val n = recorder.read(chunk, 0, chunk.size)
-                if (n <= 0) break
-                var sum = 0.0
-                for (i in 0 until n) {
-                    val s = chunk[i].toInt()
-                    sum += (s * s).toDouble()
-                    bytes[2 * i] = (s and 0xFF).toByte()
-                    bytes[2 * i + 1] = (s shr 8 and 0xFF).toByte()
+                if (n <= 0) {
+                    if (bytes == 0) return microphoneFailed(s)
+                    break
                 }
-                out.write(bytes, 0, 2 * n)
-                val level = (sqrt(sum / n) / 32768.0).toFloat()
-                post { listener.onLevel((level * 8).coerceIn(0f, 1f)) }
-                if (level > SPEECH) {
-                    heard = true
-                    quietMs = 0
-                } else if (heard) {
-                    quietMs += n * 1000 / RATE
-                    if (quietMs >= PAUSE_MS) break
-                }
+                bytes += n
+                val sound = s.dictation.addSound(chunk.copyOf(n))
+                post(s) { listener.onLevel((sound.level * 8).coerceIn(0f, 1f)) }
+                if (sound.paused) break
             }
+        } catch (e: IllegalStateException) {
+            return microphoneFailed(s)
         } finally {
             try {
                 recorder.stop()
@@ -130,22 +165,59 @@ class VoiceInput(private val listener: Listener) {
             }
             recorder.release()
         }
-        return Recording(out.toByteArray(), heard)
+        post(s) { listener.onWriting() }
+        s.dictation.endSound()
     }
 
-    private fun post(block: () -> Unit) {
-        main.post(block)
+    /** Another app has the microphone, or it does not work. */
+    private fun microphoneFailed(s: Session) {
+        s.deaf = true
+        s.dictation.cancel()
+        finish(s) { listener.onFailed() }
+    }
+
+    private fun post(s: Session, block: () -> Unit) {
+        main.post { if (!s.cancelled) block() }
+    }
+
+    /** Ends a dictation: [block] is its last callback. */
+    private fun finish(s: Session, block: () -> Unit) = post(s) {
+        s.cancelled = true
+        if (session === s) session = null
+        block()
     }
 
     companion object {
         private const val TAG = "PingolinKeyboard"
-        const val RATE = 16_000
-        private const val MAX_BYTES = RATE * 2 * 120
+        private const val RATE = 16_000
+        private const val BYTES_A_SECOND = RATE * 2
+        private const val MAX_BYTES = BYTES_A_SECOND * 600
+        private const val MAX_BYTES_AT_ONCE = BYTES_A_SECOND * 120
 
-        /** Loudness (RMS of full scale) that counts as speech, and the pause that ends it. */
-        private const val SPEECH = 0.02
-        private const val PAUSE_MS = 2_000
-        private val THREADS = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+        /** How long a model stays loaded after a dictation. */
+        private const val KEEP_SECONDS = 30L
+
+        private val THREADS: UInt by lazy { threads(coreSizes(), Runtime.getRuntime().availableProcessors()).toUInt() }
+
+        /**
+         * Threads for a model: one for each of the phone's fast cores, 2 to 4,
+         * because a slow core would keep the fast ones waiting. [sizes]: how
+         * much each core gets done. If Linux does not say, [count] decides, the
+         * number of cores: 1 to 4 threads.
+         */
+        fun threads(sizes: List<Int>, count: Int): Int {
+            val largest = sizes.maxOrNull() ?: return count.coerceIn(1, 4)
+            return sizes.count { it * 2 > largest }.coerceIn(2, 4)
+        }
+
+        private fun coreSizes(): List<Int> =
+            (0 until Runtime.getRuntime().availableProcessors()).mapNotNull { core ->
+                try {
+                    File("/sys/devices/system/cpu/cpu$core/cpu_capacity").readText().trim().toIntOrNull()
+                } catch (e: IOException) {
+                    null
+                }
+            }
 
         /** Whisper marks silence and sounds in brackets: "[BLANK_AUDIO]", "(music)". */
         fun clean(text: String): String =

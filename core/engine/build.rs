@@ -4,6 +4,10 @@
 //! With the `voice` feature, compiles whisper.cpp and ggml (MIT, vendored in
 //! `whisper/`, v1.9.5) and the C shim `whisper/pk_voice.cpp` from source.
 //! CPU only, no OpenMP, no GPU backends.
+//!
+//! The `voice-dotprod` feature is for a second 64-bit ARM library: newer phones
+//! have dot product instructions, and the largest model runs three times as
+//! fast with them. The app loads the library that fits the phone.
 
 use std::env;
 use std::path::PathBuf;
@@ -37,6 +41,7 @@ const CPP_FILES: &[&str] = &[
     "ggml/src/ggml-cpu/vec.cpp",
     "ggml/src/ggml-cpu/ops.cpp",
     "src/whisper.cpp",
+    "src/parakeet.cpp",
     // Apple's Neural Engine encoder; elsewhere it compiles to stubs.
     "src/aneforge/whisper-aneforge.cpp",
     "pk_voice.cpp",
@@ -45,6 +50,7 @@ const CPP_FILES: &[&str] = &[
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_VOICE");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_VOICE_DOTPROD");
     if env::var_os("CARGO_FEATURE_VOICE").is_none() {
         return;
     }
@@ -52,6 +58,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", root.display());
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let dotprod = env::var_os("CARGO_FEATURE_VOICE_DOTPROD").is_some();
+    assert!(
+        !dotprod || arch == "aarch64",
+        "voice-dotprod is for 64-bit ARM"
+    );
 
     // llamafile's matrix code speeds up 64-bit CPUs; on 32-bit ARM it needs
     // half-precision NEON that plain NEON lacks, so ggml's own code runs there.
@@ -83,6 +94,7 @@ fn main() {
             .define("_XOPEN_SOURCE", "600")
             .define("_GNU_SOURCE", None)
             .define("WHISPER_VERSION", "\"1.9.5\"")
+            .define("PARAKEET_VERSION", "\"1.9.5\"")
             .opt_level(3)
             .warnings(false)
             .pic(true);
@@ -90,6 +102,11 @@ fn main() {
             build.define("GGML_USE_LLAMAFILE", None);
         }
         match arch.as_str() {
+            "aarch64" if dotprod => {
+                // Quantized weights are laid out for these instructions as the model loads.
+                build.define("GGML_USE_CPU_REPACK", None);
+                build.flag("-march=armv8.2-a+dotprod+fp16");
+            }
             // Every 64-bit ARM phone; newer instructions are not assumed.
             "aarch64" => {
                 build.flag("-march=armv8-a");

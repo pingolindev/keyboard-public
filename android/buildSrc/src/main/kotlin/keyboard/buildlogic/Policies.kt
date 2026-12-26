@@ -28,7 +28,7 @@ object ManifestPolicy {
 
     /**
      * The only permissions the keyboard may hold. The microphone is for voice
-     * typing, asked for at its first use.
+     * typing, asked for when a voice model is added or at the first tap on it.
      */
     val ALLOWED_PERMISSIONS: Set<String> = setOf("android.permission.RECORD_AUDIO")
 

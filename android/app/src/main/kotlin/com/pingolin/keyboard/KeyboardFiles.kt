@@ -44,14 +44,17 @@ object KeyboardFiles {
     private fun ByteArray.startsWith(prefix: ByteArray): Boolean =
         size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }
 
-    /** Adds the file at [uri]; the message to show. Slow: not on the main thread. */
-    fun add(context: Context, uri: Uri): String {
+    /** What became of a file: the [message] to show, and whether a [voiceModel] was added. */
+    data class Added(val message: String, val voiceModel: Boolean = false)
+
+    /** Adds the file at [uri]. Slow: not on the main thread. */
+    fun add(context: Context, uri: Uri): Added {
         val resolver = context.contentResolver
-        val header = read(resolver, uri, LANGUAGE_MAGIC.size) ?: return context.getString(R.string.file_unreadable)
+        val header = read(resolver, uri, LANGUAGE_MAGIC.size) ?: return Added(context.getString(R.string.file_unreadable))
         return when (kindOf(header)) {
-            KeyboardFileKind.LANGUAGE -> addLanguage(context, uri)
+            KeyboardFileKind.LANGUAGE -> Added(addLanguage(context, uri))
             KeyboardFileKind.VOICE -> addVoiceModel(context, uri)
-            KeyboardFileKind.UNKNOWN -> context.getString(R.string.file_not_keyboard)
+            KeyboardFileKind.UNKNOWN -> Added(context.getString(R.string.file_not_keyboard))
         }
     }
 
@@ -70,12 +73,13 @@ object KeyboardFiles {
         }
     }
 
-    private fun addVoiceModel(context: Context, uri: Uri): String {
+    private fun addVoiceModel(context: Context, uri: Uri): Added {
         val result = open(context.contentResolver, uri)?.use { VoiceModels.get(context).install(it) }
         return when (result) {
-            null, VoiceModels.Result.Failed -> context.getString(R.string.file_unreadable)
-            VoiceModels.Result.NotOfficial -> context.getString(R.string.voice_not_official)
-            is VoiceModels.Result.Installed -> context.getString(R.string.voice_added, result.model.name)
+            null, VoiceModels.Result.Failed -> Added(context.getString(R.string.file_unreadable))
+            VoiceModels.Result.NotOfficial -> Added(context.getString(R.string.voice_not_official))
+            VoiceModels.Result.NoSpace -> Added(context.getString(R.string.voice_no_space))
+            is VoiceModels.Result.Installed -> Added(context.getString(R.string.voice_added), voiceModel = true)
         }
     }
 

@@ -1,0 +1,3 @@
+There is now a microphone above the keys. If you have no voice model yet, tap it to choose one. Your browser downloads it.
+
+New voice models write while you speak. The largest knows 25 European languages and makes far fewer mistakes than the old ones. If you already have a voice model, get a new one in the settings.

@@ -26,7 +26,6 @@ import androidx.customview.widget.ExploreByTouchHelper
 
 /** What the tools row of the strip offers. */
 enum class Tool(val icon: Int, val label: Int, val checkable: Boolean) {
-    VOICE(R.drawable.ic_mic, R.string.tool_voice, false),
     INCOGNITO(R.drawable.ic_incognito, R.string.tool_incognito, true),
     TEXT_EDITING(R.drawable.ic_text_editing, R.string.tool_text_editing, false),
     TERMINAL(R.drawable.ic_terminal, R.string.tool_terminal, true),
@@ -36,18 +35,20 @@ enum class Tool(val icon: Int, val label: Int, val checkable: Boolean) {
 
 /**
  * The strip above the keys: a tools button, then three words, the middle one
- * being what a space will do. An autocorrection shows in bold; the typed word
- * it would replace shows in quotes, so a tap keeps it. The tools button swaps
- * the words for the tools row. In incognito the strip is tinted and the
- * button shows the incognito mark. Holding a word the keyboard learned from
- * the user asks whether to forget it: the strip shows the question and a
- * Forget button, and the tools button cancels.
+ * being what a space will do, and a microphone that starts voice typing. An
+ * autocorrection shows in bold; the typed word it would replace shows in
+ * quotes, so a tap keeps it. The tools button swaps the words for the tools
+ * row. In incognito the strip is tinted and the button shows the incognito
+ * mark. Holding a word the keyboard learned from the user asks whether to
+ * forget it: the strip shows the question and a Forget button, and the tools
+ * button cancels.
  */
 @SuppressLint("ViewConstructor") // only KeyboardService creates it, in code
 class SuggestionStripView(
     context: Context,
     private val onPick: (Slot) -> Unit,
     private val onTool: (Tool) -> Unit,
+    private val onMicrophone: () -> Unit,
     /** The user chose to forget a word the keyboard learned from them. */
     private val onForget: (String) -> Unit,
 ) : View(context) {
@@ -59,6 +60,7 @@ class SuggestionStripView(
     private var toolsOpen = false
     private var incognito = false
     private var checked: Set<Tool> = emptySet()
+    private var microphone = false
     private var pressed = NONE
     private val rect = RectF()
 
@@ -111,7 +113,8 @@ class SuggestionStripView(
     fun show(strip: Strip) {
         if (strip == this.strip) return
         this.strip = strip
-        if (!toolsOpen) pressed = NONE
+        // The word under the finger is another one now; the buttons at the ends stay.
+        if (!toolsOpen && pressed != BUTTON && pressed != MICROPHONE) pressed = NONE
         changed()
     }
 
@@ -119,6 +122,13 @@ class SuggestionStripView(
     fun setIncognito(on: Boolean) {
         if (incognito == on) return
         incognito = on
+        changed()
+    }
+
+    /** Whether the microphone shows: not in password and number fields. */
+    fun setMicrophone(on: Boolean) {
+        if (microphone == on) return
+        microphone = on
         changed()
     }
 
@@ -160,6 +170,8 @@ class SuggestionStripView(
 
     private fun cells(): Int = if (toolsOpen) TOOLS.size else SLOTS
 
+    private fun geometry() = StripGeometry(width.toFloat(), height.toFloat(), rtl, microphone, cells())
+
     /** The question about forgetting: the first two cells; the Forget button: the last. */
     private fun questionBounds(out: RectF) {
         bounds(if (rtl) 2 else 1, out)
@@ -170,29 +182,16 @@ class SuggestionStripView(
 
     private fun forgetBounds(out: RectF) = bounds(if (rtl) 1 else SLOTS, out)
 
-    /** Item [id]: [BUTTON], or cell id - 1 counted from the left of the screen. */
     private fun bounds(id: Int, out: RectF) {
-        val button = height.toFloat()
-        if (id == BUTTON) {
-            if (rtl) out.set(width - button, 0f, width.toFloat(), height.toFloat()) else out.set(0f, 0f, button, height.toFloat())
-            return
-        }
-        val start = if (rtl) 0f else button
-        val w = (width - button) / cells()
-        val left = start + (id - 1) * w
-        out.set(left, 0f, left + w, height.toFloat())
+        val strip = geometry()
+        out.set(strip.left(id), 0f, strip.right(id), height.toFloat())
     }
 
     private fun itemAt(x: Float): Int {
-        val button = height.toFloat()
-        if (if (rtl) x >= width - button else x < button) return BUTTON
-        if (forgetting != null) {
-            forgetBounds(rect)
-            return if (x >= rect.left && x < rect.right) FORGET else QUESTION
-        }
-        val start = if (rtl) 0f else button
-        val w = (width - button) / cells()
-        return 1 + ((x - start) / w).toInt().coerceIn(0, cells() - 1)
+        val item = geometry().itemAt(x)
+        if (forgetting == null || item == BUTTON || item == MICROPHONE) return item
+        forgetBounds(rect)
+        return if (x >= rect.left && x < rect.right) FORGET else QUESTION
     }
 
     /** The word in cell [id]; the middle stays in the middle. */
@@ -210,6 +209,7 @@ class SuggestionStripView(
     }
 
     private fun hasItem(id: Int): Boolean = when {
+        id == MICROPHONE -> microphone
         forgetting != null -> id == BUTTON || id == FORGET
         else -> id == BUTTON || slotAt(id) != null || toolAt(id) != null
     }
@@ -225,6 +225,11 @@ class SuggestionStripView(
         bounds(BUTTON, rect)
         if (pressed == BUTTON) canvas.drawRect(rect, pressedPaint)
         drawIcon(canvas, buttonIcon(), rect, labelColor)
+        if (microphone) {
+            bounds(MICROPHONE, rect)
+            if (pressed == MICROPHONE) canvas.drawRect(rect, pressedPaint)
+            drawIcon(canvas, R.drawable.ic_mic, rect, labelColor)
+        }
         val word = forgetting
         if (word != null) {
             drawQuestion(canvas, word)
@@ -246,9 +251,13 @@ class SuggestionStripView(
             if (id > 1) canvas.drawRect(rect.left, height * 0.25f, rect.left + density, height * 0.75f, dividerPaint)
             val slot = slotAt(id) ?: continue
             val paint = if (slot.role == Slot.Role.AUTOCORRECT) boldPaint else textPaint
-            val label = TextUtils.ellipsize(display(slot), paint, rect.width() - 2 * padding, TextUtils.TruncateAt.END)
+            // A long word is drawn narrower before it is cut.
+            val room = rect.width() - 2 * padding
+            paint.textScaleX = (room / paint.measureText(display(slot))).coerceIn(NARROWEST, 1f)
+            val label = TextUtils.ellipsize(display(slot), paint, room, TextUtils.TruncateAt.END)
             val baseline = height / 2f - (paint.descent() + paint.ascent()) / 2f
             canvas.drawText(label, 0, label.length, rect.centerX(), baseline, paint)
+            paint.textScaleX = 1f
         }
     }
 
@@ -279,6 +288,7 @@ class SuggestionStripView(
         if (slot.role == Slot.Role.TYPED) "“${slot.text}”" else slot.text
 
     private fun describe(id: Int): String {
+        if (id == MICROPHONE) return context.getString(R.string.tool_voice)
         forgetting?.let { word ->
             return when (id) {
                 BUTTON -> context.getString(android.R.string.cancel)
@@ -301,6 +311,11 @@ class SuggestionStripView(
     }
 
     private fun activate(id: Int) {
+        if (id == MICROPHONE) {
+            closeTools()
+            onMicrophone()
+            return
+        }
         val word = forgetting
         if (word != null) {
             closeTools()
@@ -374,9 +389,10 @@ class SuggestionStripView(
             if (forgetting != null) {
                 virtualViewIds.add(QUESTION)
                 virtualViewIds.add(FORGET)
-                return
+            } else {
+                for (id in 1..cells()) if (hasItem(id)) virtualViewIds.add(id)
             }
-            for (id in 1..cells()) if (hasItem(id)) virtualViewIds.add(id)
+            if (microphone) virtualViewIds.add(MICROPHONE)
         }
 
         override fun onPopulateNodeForVirtualView(virtualViewId: Int, node: AccessibilityNodeInfoCompat) {
@@ -417,12 +433,16 @@ class SuggestionStripView(
 
     private companion object {
         const val SLOTS = 3
-        const val BUTTON = 0
+        const val BUTTON = StripGeometry.BUTTON
+        const val MICROPHONE = StripGeometry.MICROPHONE
         const val NONE = -1
 
         /** The question about forgetting a word, and its Forget button. */
         const val QUESTION = 100
         const val FORGET = 101
+
+        /** How narrow a long word gets before it is cut. */
+        const val NARROWEST = 0.8f
         val TOOLS = Tool.entries
     }
 }

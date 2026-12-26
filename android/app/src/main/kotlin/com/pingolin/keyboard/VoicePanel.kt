@@ -28,8 +28,7 @@ class VoicePanel(
         WRITING(R.string.voice_writing, null),
         NOTHING(R.string.voice_nothing, R.string.voice_again),
         FAILED(R.string.voice_failed, R.string.voice_again),
-        NO_MODEL(R.string.voice_no_model, R.string.voice_set_up),
-        NO_MIC(R.string.voice_no_mic, R.string.voice_allow),
+        NO_LANGUAGE(R.string.voice_no_language, R.string.voice_get),
         LOCKED(R.string.voice_locked, null),
     }
 
@@ -86,6 +85,8 @@ class VoicePanel(
         action.visibility = if (state.action == null) INVISIBLE else VISIBLE
         state.action?.let { action.text = context.getString(it) }
         level.visibility = if (state == State.LISTENING) VISIBLE else INVISIBLE
+        // Nobody touches the phone while they speak.
+        keepScreenOn = state == State.LISTENING || state == State.WRITING
         if (state != State.LISTENING) level.level = 0f
     }
 

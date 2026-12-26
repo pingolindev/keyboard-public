@@ -90,6 +90,12 @@ SPDX-FileCopyrightText = "Tatoeba contributors <https://tatoeba.org>"
 SPDX-License-Identifier = "LicenseRef-CC-BY-2.0-FR"
 
 [[annotations]]
+path = "licenses/voice-models.txt"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Pingolin LLC"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+[[annotations]]
 path = "licenses/emoji.txt"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Unicode, Inc."

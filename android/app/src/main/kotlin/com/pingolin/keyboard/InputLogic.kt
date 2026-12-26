@@ -115,6 +115,16 @@ class InputLogic(
     private var cursor = UNKNOWN
     private var composeStart = UNKNOWN
 
+    /** The text being typed is [voiceSpace] and what voice typing hears. */
+    private var speaking = false
+    private var voiceSpace = ""
+
+    /** The text just before the words that may still change: what was there already, then what voice typing settled. */
+    private var voiceBefore = ""
+
+    /** The field started anew while the user spoke: the words that could still change, to be taken up again. */
+    private var voiceLeft: String? = null
+
     /**
      * What the field will report for the edits it has not reported yet, oldest
      * first: the cursor, then where the word being typed starts and ends (-1
@@ -165,6 +175,9 @@ class InputLogic(
 
     val isComposing: Boolean get() = composing.isNotEmpty()
 
+    /** Voice typing has its place in the field, or can find it again. */
+    val isSpeaking: Boolean get() = speaking || voiceLeft != null
+
     /**
      * A field opens. [before] and [after] are the text around its cursor, if
      * the field gave it with its start (it then is not asked). Text before
@@ -173,6 +186,11 @@ class InputLogic(
      */
     fun start(policy: InputPolicy, selStart: Int, selEnd: Int, before: CharSequence? = null, after: CharSequence? = null) = edit {
         pending.clear()
+        if (speaking) voiceLeft = composing.toString()
+        speaking = false
+        // The same field can start anew with the word still marked as being
+        // typed, as when the phone is turned: the next edit would replace it.
+        if (composing.isNotEmpty()) field.finishComposingText()
         clearWord()
         resetSpaces()
         field.reset()
@@ -215,6 +233,8 @@ class InputLogic(
     }
 
     fun finish() = edit {
+        speaking = false
+        voiceLeft = null
         if (composing.isNotEmpty()) field.finishComposingText()
         clearWord()
         expect()
@@ -329,19 +349,104 @@ class InputLogic(
         show(Strip.EMPTY)
     }
 
-    /** Writes what voice typing heard, with a space before it after a word. */
-    fun onVoice(text: String) = type {
-        if (composing.isNotEmpty()) {
-            field.finishComposingText()
-            clearWord()
-            expect()
-        }
+    /** Voice typing begins: what was being typed stays, and the spoken text goes after it. */
+    fun onVoiceStart() = type {
+        finishText()
         resetSpaces()
-        val before = field.textBeforeCursor(1)
-        val spaced = if (before.isNullOrEmpty() || before.last().isWhitespace()) text else " $text"
-        field.commitText(spaced)
-        advance(spaced.length)
+        voiceBefore = field.textBeforeCursor(VOICE_CONTEXT) ?: ""
+        voiceSpace = if (voiceBefore.isEmpty() || voiceBefore.last().isWhitespace()) "" else " "
+        composeStart = cursor
+        speaking = true
+        voiceLeft = null
         show(Strip.EMPTY)
+    }
+
+    /**
+     * Writes what voice typing heard. [settled] stays. [open] is shown as the
+     * text being typed; the next call replaces it. False when the user or the
+     * app went on elsewhere: then nothing more is to be written.
+     */
+    fun onVoice(settled: String, open: String): Boolean {
+        type {
+            if (voiceLeft != null) takeUp()
+            if (!speaking) return@type
+            if (composing.isEmpty()) composeStart = cursor
+            field.beginBatchEdit()
+            if (settled.isNotEmpty()) {
+                val text = voiceSpace + settled
+                field.commitText(text)
+                composing.setLength(0)
+                voiceBefore = (voiceBefore + text).takeLast(VOICE_CONTEXT)
+                voiceSpace = " "
+                if (composeStart != UNKNOWN) composeStart += text.length
+                afterCompose()
+            }
+            if (open.isNotEmpty() || composing.isNotEmpty()) {
+                composing.setLength(0)
+                if (open.isNotEmpty()) composing.append(voiceSpace).append(open)
+                field.setComposingText(composing.toString())
+            }
+            field.endBatchEdit()
+            afterCompose()
+        }
+        return speaking
+    }
+
+    /** Voice typing is over: what it wrote stays. */
+    fun onVoiceEnd() = edit {
+        voiceLeft = null
+        if (!speaking) return@edit
+        speaking = false
+        finishText()
+        clearWord()
+    }
+
+    /** What is being typed stays as it is. */
+    private fun finishText() {
+        if (composing.isEmpty()) return
+        field.finishComposingText()
+        clearWord()
+        expect()
+    }
+
+    /**
+     * After the start of a field: whether voice typing goes on in it. Some
+     * apps start the field anew after every change of its text, and a web page
+     * moves between its fields in the same way.
+     */
+    fun keepsVoice(): Boolean {
+        type { if (!isVoiceField()) voiceLeft = null }
+        return isSpeaking
+    }
+
+    /**
+     * Whether the user speaks into this field, which started anew: the text
+     * before its cursor is what voice typing left there. Without any text,
+     * nothing tells two fields apart.
+     */
+    private fun isVoiceField(): Boolean {
+        val left = voiceLeft ?: return false
+        if (cursor == UNKNOWN) return false
+        val known = voiceBefore + left
+        val before = field.fresh(known.length) ?: return false
+        if (before == known) return known.isNotEmpty()
+        // An app that starts its field anew in the middle of an edit loses the
+        // rest: the words that could still change, which come again.
+        if (voiceBefore.isEmpty() || !before.endsWith(voiceBefore) || field.textAfterCursor(left.length) == left) return false
+        voiceLeft = ""
+        return true
+    }
+
+    /** The field started anew: the words left in it that could still change become the text being typed. */
+    private fun takeUp() {
+        val left = if (isVoiceField()) voiceLeft else null
+        voiceLeft = null
+        if (left == null) return
+        composeStart = cursor - left.length
+        if (left.isNotEmpty()) field.setComposingRegion(composeStart, cursor)
+        composing.append(left)
+        speaking = true
+        expect()
     }
 
     /** An emoji from the panel or its search: it ends the word being typed, as typed. */
@@ -373,6 +478,8 @@ class InputLogic(
     /** The same field with other rules (the language or incognito changed). */
     fun updatePolicy(policy: InputPolicy) = edit {
         this.policy = policy
+        // The strip has no words while the user speaks.
+        if (speaking) return@edit
         if (composing.isNotEmpty()) refresh() else showPredictions()
     }
 
@@ -703,13 +810,22 @@ class InputLogic(
                 if (composeTo - composeFrom == composing.length) sync(newEnd)
                 return
             }
+            if (speaking && collapsed && composeFrom < 0 && newStart == cursor) {
+                // The field no longer marks the spoken text, which is still there. Some do so before they start anew.
+                voiceLeft = composing.toString()
+                speaking = false
+                clearWord()
+                sync(newStart)
+                return
+            }
             moved = true
             field.finishComposingText()
             clearWord()
             resetSpaces()
             show(Strip.EMPTY)
             adopt(newStart, newEnd)
-            resume()
+            // What was said stays. The words after it belong elsewhere now.
+            if (speaking) speaking = false else resume()
             return
         }
         if (collapsed && cursor == UNKNOWN) {
@@ -720,9 +836,13 @@ class InputLogic(
         }
         if (collapsed && newStart == cursor) return
         moved = true
+        speaking = false
         resetSpaces()
         show(Strip.EMPTY)
         adopt(newStart, newEnd)
+        // A field that started anew says late where its cursor is: the words before it tell whether the user moved it.
+        if (isVoiceField()) return
+        voiceLeft = null
         resume()
     }
 
@@ -1105,6 +1225,9 @@ class InputLogic(
         private const val CONTEXT = 64
         /** The longest word that can be typed again. */
         private const val MAX_WORD = 32
+
+        /** Characters by which voice typing knows its field again. */
+        private const val VOICE_CONTEXT = 100
 
         /** Characters read back for the address being typed. */
         private const val TOKEN = 100

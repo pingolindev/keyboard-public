@@ -3,16 +3,13 @@
 
 package com.pingolin.keyboard
 
-import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.DocumentsContract
 import android.provider.Settings
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -109,7 +106,6 @@ class SetupActivity : Activity() {
         setUpAppearance()
         setUpVoice()
         setUpClipboard()
-        if (savedInstanceState == null) askForMicrophone(intent, openedForIt = true)
 
         val learn = findViewById<Switch>(R.id.learn)
         learn.isChecked = settings.learnWords
@@ -142,12 +138,6 @@ class SetupActivity : Activity() {
         showVoice()
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        askForMicrophone(intent, openedForIt = false)
-    }
-
     /** A switch's label with a hint under it, smaller and lighter. TalkBack reads both. */
     private fun withHint(label: String, hint: String): CharSequence {
         val attrs = obtainStyledAttributes(intArrayOf(android.R.attr.textColorSecondary))
@@ -159,22 +149,6 @@ class SetupActivity : Activity() {
             setSpan(RelativeSizeSpan(HINT_SIZE), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             setSpan(ForegroundColorSpan(color), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
-    }
-
-    /** Closes after the answer when this screen was opened only to ask. */
-    private var closeAfterMicrophone = false
-
-    /** The keyboard sends the user here when voice typing needs the microphone. */
-    private fun askForMicrophone(intent: Intent, openedForIt: Boolean) {
-        if (!intent.getBooleanExtra(EXTRA_ASK_MIC, false)) return
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) return
-        closeAfterMicrophone = openedForIt
-        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MIC)
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_MIC && closeAfterMicrophone) finish()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -252,21 +226,10 @@ class SetupActivity : Activity() {
     }
 
     private fun setUpVoice() {
-        val models = VoiceModels.get(this)
-        findViewById<Button>(R.id.voice_get).setOnClickListener {
-            val list = models.official
-            AlertDialog.Builder(this)
-                .setTitle(R.string.voice_get)
-                .setItems(list.map { it.name }.toTypedArray()) { _, which ->
-                    val url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${list[which].file}"
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
-        }
+        findViewById<Button>(R.id.voice_get).setOnClickListener { startActivity(VoiceSetupActivity.chooseModel(this, packageName, language = null)) }
         findViewById<Button>(R.id.voice_open).setOnClickListener { pick(REQUEST_VOICE) }
         findViewById<Button>(R.id.voice_remove).setOnClickListener {
-            models.remove()
+            VoiceModels.get(this).remove()
             showVoice()
         }
         showVoice()
@@ -279,9 +242,9 @@ class SetupActivity : Activity() {
         findViewById<Button>(R.id.voice_remove).visibility = if (installed == null) View.GONE else View.VISIBLE
     }
 
-    /** A language file or voice model the user picked: added, and the screen shows it. */
+    /** A language file the user picked: added, and the screen shows it. */
     private fun openKeyboardFile(uri: Uri) {
-        val message = KeyboardFiles.add(this, uri)
+        val message = KeyboardFiles.add(this, uri).message
         runOnUiThread {
             toast(message)
             showLanguages()
@@ -403,12 +366,7 @@ class SetupActivity : Activity() {
     @Suppress("DEPRECATION") // the platform Activity's result API; no androidx.activity here
     /** The system's file picker, opened in Downloads, where the browser saves. */
     private fun pick(request: Int) {
-        val downloads = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download")
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
-            .addCategory(Intent.CATEGORY_OPENABLE)
-            .setType("*/*")
-            .putExtra(DocumentsContract.EXTRA_INITIAL_URI, downloads)
-        startActivityForResult(intent, request)
+        startActivityForResult(OpenFileActivity.picker(ours = request != REQUEST_IMPORT), request)
     }
 
     @Suppress("DEPRECATION")
@@ -460,7 +418,7 @@ class SetupActivity : Activity() {
             REQUEST_LANGUAGE -> io.execute { openKeyboardFile(uri) }
             REQUEST_EXPORT -> io.execute { writeExport(uri) }
             REQUEST_IMPORT -> io.execute { readImport(uri) }
-            REQUEST_VOICE -> io.execute { openKeyboardFile(uri) }
+            REQUEST_VOICE -> startActivity(OpenFileActivity.add(this, data))
         }
     }
 
@@ -563,14 +521,11 @@ class SetupActivity : Activity() {
         /** Google Play requires a link to it inside the app. */
         private const val PRIVACY_POLICY = "https://github.com/pingolindev/keyboard-public/blob/main/PRIVACY.md"
 
-        /** Set by the keyboard: ask for the microphone at once. */
-        const val EXTRA_ASK_MIC = "com.pingolin.keyboard.ASK_MIC"
         private const val HEIGHT_STEP = 5
         private const val HINT_SIZE = 0.85f
         private const val REQUEST_LANGUAGE = 1
         private const val REQUEST_EXPORT = 2
         private const val REQUEST_IMPORT = 3
         private const val REQUEST_VOICE = 4
-        private const val REQUEST_MIC = 5
     }
 }

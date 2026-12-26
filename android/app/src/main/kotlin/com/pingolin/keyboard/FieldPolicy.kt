@@ -74,6 +74,9 @@ object FieldPolicy {
             !isPassword(inputType) &&
             (inputType and InputType.TYPE_MASK_VARIATION) !in EMAIL_ADDRESSES
 
+    /** Whether the user can speak here: text fields, but not passwords. */
+    fun maySpeak(inputType: Int): Boolean = isText(inputType) && !isPassword(inputType)
+
     /** Whether words typed here may be learned: not in web addresses or where the app asks for no suggestions. */
     fun mayLearnWords(inputType: Int): Boolean = !asksNoSuggestions(inputType) && !isWebAddress(inputType)
 

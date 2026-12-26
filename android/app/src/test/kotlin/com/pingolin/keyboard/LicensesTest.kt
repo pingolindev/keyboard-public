@@ -50,7 +50,8 @@ class LicensesTest {
         // What the first paragraphs of each license's text start with.
         val titles = mapOf(
             "GPL 3.0 or later" to "GNU GENERAL PUBLIC LICENSE", "Apache 2.0" to "Apache License", "MIT" to "Permission is hereby granted",
-            "MPL 2.0" to "Mozilla Public License Version 2.0", "CC BY 2.0 FR" to "Creative Commons Paternité 2.0 France", "Unicode 3.0" to "UNICODE LICENSE V3",
+            "MPL 2.0" to "Mozilla Public License Version 2.0", "CC BY 2.0 FR" to "Creative Commons Paternité 2.0 France", "CC BY 4.0" to "Creative Commons Attribution 4.0 International",
+            "Unicode 3.0" to "UNICODE LICENSE V3",
         )
         for (page in pages) {
             val text = page.files.flatMap { Licenses.paragraphs(page(it).readText()) }

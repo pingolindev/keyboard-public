@@ -4,13 +4,35 @@
 package com.pingolin.keyboard
 
 import android.content.Context
+import android.system.ErrnoException
+import android.system.OsConstants
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 
 /** A voice model the keyboard knows, from assets/voice/official.tsv. */
-data class VoiceModelFile(val file: String, val sha256: String, val bytes: Long, val allLanguages: Boolean, val name: String)
+data class VoiceModelFile(
+    val file: String,
+    val sha256: String,
+    val bytes: Long,
+    /** Writes while the user speaks. The others write once the user stops, and are no longer offered. */
+    val live: Boolean,
+    /** Codes of the languages it knows; empty for all [WHISPER_LANGUAGES] of Whisper. */
+    val languages: Set<String>,
+    val name: String,
+) {
+    /** Whether it knows the keyboard language [tag]. */
+    fun knows(tag: String): Boolean = languages.isEmpty() || VoiceModels.languageCode(tag) in languages
+
+    /** How many languages it knows besides those of [tags]: English (US) and (UK) are one. */
+    fun othersThan(tags: List<String>): Int =
+        (if (languages.isEmpty()) WHISPER_LANGUAGES else languages.size) - tags.filter(::knows).map(VoiceModels::languageCode).toSet().size
+
+    private companion object {
+        const val WHISPER_LANGUAGES = 99
+    }
+}
 
 /**
  * The voice model on the phone, one at a time, in credential-encrypted
@@ -31,6 +53,8 @@ class VoiceModels private constructor(context: Context) {
         data class Installed(val model: VoiceModelFile) : Result
 
         data object NotOfficial : Result
+
+        data object NoSpace : Result
 
         data object Failed : Result
     }
@@ -64,7 +88,7 @@ class VoiceModels private constructor(context: Context) {
             if (!temp.renameTo(File(dir, model.file))) return Result.Failed
             Result.Installed(model)
         } catch (e: IOException) {
-            Result.Failed
+            if ((e.cause as? ErrnoException)?.errno == OsConstants.ENOSPC) Result.NoSpace else Result.Failed
         } finally {
             temp.delete()
         }
@@ -79,25 +103,51 @@ class VoiceModels private constructor(context: Context) {
         private const val DIR = "voice"
         private const val OFFICIAL = "voice/official.tsv"
 
-        /** Where to download the official models, in the browser. */
-        const val DOWNLOAD_PAGE = "https://huggingface.co/ggerganov/whisper.cpp/tree/main"
+        /** Every model offered for download is an asset of this release. */
+        private const val RELEASE = "https://github.com/pingolindev/keyboard-public/releases/download/voice-models-1"
+
+        /** Phones with less memory than this are not offered models of [LARGE] bytes or more, unless a language has no other. */
+        private const val ENOUGH_MEMORY = 3_000_000_000L
+        private const val LARGE = 200_000_000L
 
         @Volatile private var instance: VoiceModels? = null
 
         fun get(context: Context): VoiceModels =
             instance ?: synchronized(this) { instance ?: VoiceModels(context).also { instance = it } }
 
-        /** Reads the official list: file, sha256, bytes, "en" or "all", name. */
+        /** Where the browser gets [model]. */
+        fun downloadUrl(model: VoiceModelFile): String = "$RELEASE/${model.file}"
+
+        /**
+         * The models of [official] to offer, the best first: those that know
+         * more of the user's [languages] (keyboard tags), then as the list has
+         * them. On a phone without the [fast] engine the largest are slower
+         * than speech: of those that know as many languages, a smaller one
+         * comes first. With little [memory] the large ones are left out,
+         * unless one of the languages has no other.
+         */
+        fun offer(official: List<VoiceModelFile>, languages: List<String>, fast: Boolean, memory: Long): List<VoiceModelFile> {
+            val known = { model: VoiceModelFile -> languages.count(model::knows) }
+            val useful = official.filter { it.live && known(it) > 0 }
+            val small = useful.filter { it.bytes < LARGE }
+            val smallWillDo = languages.all { tag -> small.any { it.knows(tag) } || useful.none { it.knows(tag) } }
+            return (if (memory < ENOUGH_MEMORY && smallWillDo) small else useful).sortedWith(
+                compareByDescending(known).thenBy { !fast && it.bytes >= LARGE },
+            )
+        }
+
+        /** Reads the official list: file, sha256, bytes, "live" or "old", languages ("all", or codes with commas), name. */
         fun read(tsv: String): List<VoiceModelFile> = tsv.lines()
             .filter { it.isNotBlank() && !it.startsWith("#") }
             .mapNotNull { line ->
                 val f = line.split('\t')
-                if (f.size != 5 || f[1].length != 64) return@mapNotNull null
-                VoiceModelFile(f[0], f[1], f[2].toLongOrNull() ?: return@mapNotNull null, f[3] == "all", f[4])
+                if (f.size != 6 || f[1].length != 64) return@mapNotNull null
+                val languages = if (f[4] == "all") emptySet() else f[4].split(',').toSet()
+                VoiceModelFile(f[0], f[1], f[2].toLongOrNull() ?: return@mapNotNull null, f[3] == "live", languages, f[5])
             }
 
-        /** The whisper language code for a keyboard language tag ("pt-BR" is "pt", Norwegian is "no"). */
-        fun whisperLanguage(tag: String): String = when (val language = tag.substringBefore('-').lowercase()) {
+        /** The code voice models use for a keyboard language tag ("pt-BR" is "pt", Norwegian is "no"). */
+        fun languageCode(tag: String): String = when (val language = tag.substringBefore('-').lowercase()) {
             "nb", "nn" -> "no"
             else -> language
         }

@@ -11,6 +11,11 @@
         <item name="android:statusBarColor">?android:attr/colorBackground</item>
     </style>
 
-    <!-- A file opened from the browser is being added. -->
-    <style name="Theme.PingolinKeyboard.Adding" parent="android:Theme.Material.Light.Dialog.NoActionBar" />
+    <!-- For screens that are only dialogs, over the app the user is in. -->
+    <style name="Theme.PingolinKeyboard.Dialogs" parent="Theme.PingolinKeyboard">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+    </style>
 </resources>

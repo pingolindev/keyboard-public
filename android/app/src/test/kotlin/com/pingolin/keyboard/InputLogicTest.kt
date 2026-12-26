@@ -25,6 +25,10 @@ private class FakeEditor : TextField {
 
     /** Report only the cursor, as fields do that never say where the word being typed is. */
     var cursorOnly = false
+
+    /** The app starts the field anew as soon as text is committed: text being typed after that goes nowhere, until it [opened] again. */
+    var closesOnCommit = false
+    private var closed = false
     private var batch = 0
     private var changed = false
     private val reports = ArrayDeque<IntArray>()
@@ -63,6 +67,7 @@ private class FakeEditor : TextField {
     }
 
     override fun setComposingText(text: String) {
+        if (closed) return
         arrives()
         val (from, to) = region()
         this.text.replace(from, to, text)
@@ -85,6 +90,7 @@ private class FakeEditor : TextField {
         composeTo = -1
         cursor = from + text.length
         report()
+        closed = closesOnCommit
     }
 
     override fun finishComposingText() {
@@ -189,8 +195,10 @@ private class FakeEditor : TextField {
     /** Hands the queued cursor reports to the logic, as Android does after the edit. */
     fun deliver() {
         idle()
+        var left = 100
         while (reports.isNotEmpty()) {
             val r = reports.removeFirst()
+            check(left-- > 0) { "the keyboard and the field answer each other without end: ${r.toList()} in '$text'" }
             logic?.onSelectionUpdate(r[0], r[1], r[2], r[3])
         }
     }
@@ -205,6 +213,7 @@ private class FakeEditor : TextField {
 
     /** The field opens with its text and cursor as they are now. */
     fun opened() {
+        closed = false
         last = intArrayOf(cursor, cursor, composeFrom, composeTo)
     }
 
@@ -1979,6 +1988,385 @@ class InputLogicTest {
         assertEquals("the, ", editor.toString())
         backspace()
         assertEquals("teh, ", editor.toString())
+    }
+
+    /** Voice typing hears [settled] and [open], and the field reports. */
+    private fun hear(settled: String, open: String = ""): Boolean = logic.onVoice(settled, open).also { editor.deliver() }
+
+    private fun speak() {
+        logic.onVoiceStart()
+        editor.deliver()
+    }
+
+    private fun stopSpeaking() {
+        logic.onVoiceEnd()
+        editor.deliver()
+    }
+
+    @Test
+    fun spokenWordsShowAndChangeUntilTheyAreSettled() {
+        start()
+        speak()
+        assertTrue(hear("", "I will"))
+        assertEquals(0 to 6, editor.composeFrom to editor.composeTo)
+        assertTrue(hear("", "I will scare"))
+        assertTrue(hear("", "I will scarcely see"))
+        assertTrue(hear("I will scarcely see", "much of"))
+        assertEquals("I will scarcely see much of", editor.toString())
+        // Only what may still change is marked as being typed.
+        assertEquals(19 to 27, editor.composeFrom to editor.composeTo)
+        assertTrue(hear("much of people."))
+        assertEquals("I will scarcely see much of people.", editor.toString())
+        assertEquals(-1, editor.composeFrom)
+        stopSpeaking()
+        assertFalse(logic.isSpeaking)
+        // Typing goes on as after any text.
+        type(" teh ")
+        assertEquals("I will scarcely see much of people. the ", editor.toString())
+    }
+
+    @Test
+    fun spokenTextGetsASpaceAfterAWord() {
+        start()
+        type("hello")
+        speak()
+        hear("", "there")
+        assertEquals("hello there", editor.toString())
+        hear("there, you.")
+        stopSpeaking()
+        speak()
+        hear("How are you?")
+        assertEquals("hello there, you. How are you?", editor.toString())
+        stopSpeaking()
+        type(" ")
+        speak()
+        hear("Fine.")
+        assertEquals("hello there, you. How are you? Fine.", editor.toString())
+    }
+
+    @Test
+    fun voiceTypingClosedMidwayLeavesWhatItWrote() {
+        start(existing = "Say: ")
+        speak()
+        hear("One two", "three")
+        stopSpeaking()
+        assertEquals("Say: One two three", editor.toString())
+        assertEquals(-1, editor.composeFrom)
+        // A part that was on its way comes too late.
+        assertFalse(hear("", "three four"))
+        assertEquals("Say: One two three", editor.toString())
+        assertFalse(logic.isComposing)
+    }
+
+    @Test
+    fun nothingHeardWritesNothing() {
+        start(existing = "Hi")
+        speak()
+        assertTrue(hear(""))
+        stopSpeaking()
+        assertEquals("Hi", editor.toString())
+        type("!")
+        assertEquals("Hi!", editor.toString())
+    }
+
+    @Test
+    fun tappingElsewhereEndsVoiceTyping() {
+        start(existing = "hello there")
+        speak()
+        hear("", "how are")
+        editor.tap(5)
+        assertFalse(logic.isSpeaking)
+        assertFalse(hear("", "how are you"))
+        assertEquals("hello there how are", editor.toString())
+        assertEquals(-1, editor.composeFrom)
+    }
+
+    @Test
+    fun tappingElsewhereBeforeTheFirstWordEndsItToo() {
+        start(existing = "hello there")
+        speak()
+        editor.tap(5)
+        assertFalse(logic.isSpeaking)
+        assertFalse(hear("", "how"))
+        assertEquals("hello there", editor.toString())
+    }
+
+    @Test
+    fun aMessageSentWhileSpeakingIsNotWrittenAgain() {
+        start()
+        speak()
+        hear("On my way.", "See")
+        // The app sends the text and empties the field.
+        editor.text.setLength(0)
+        editor.composeFrom = -1
+        editor.composeTo = -1
+        editor.tap(0)
+        assertFalse(hear("", "See you"))
+        assertEquals("", editor.toString())
+    }
+
+    /** The app starts the field anew, as some do after every change: the word being typed is let go first. */
+    private fun restart(policy: InputPolicy = prose) {
+        editor.finishComposingText()
+        editor.deliver()
+        editor.opened()
+        logic.start(InputPolicy.PLAIN, editor.cursor, editor.cursor)
+        logic.start(policy, editor.cursor, editor.cursor)
+    }
+
+    @Test
+    fun aFieldThatStartsAnewAfterEveryChangeHasTheTextOnce() {
+        for (policy in listOf(prose, InputPolicy.PLAIN)) {
+            editor.text.setLength(0)
+            start(policy, existing = "Well")
+            speak()
+            for ((settled, open) in listOf("" to "I", "" to "I will", "I will" to "scarcely", "" to "scarcely see", "scarcely see." to "")) {
+                assertTrue(logic.isSpeaking)
+                assertTrue(hear(settled, open))
+                restart(policy)
+            }
+            assertEquals("Well I will scarcely see.", editor.toString())
+            stopSpeaking()
+        }
+    }
+
+    @Test
+    fun aFieldThatLetsGoOfTheTextKeepsGettingIt() {
+        start(existing = "Well")
+        speak()
+        hear("", "I will")
+        editor.finishComposingText()
+        editor.deliver()
+        assertTrue(logic.isSpeaking)
+        assertTrue(hear("", "I will scarcely"))
+        assertTrue(hear("I will scarcely", "see"))
+        assertEquals("Well I will scarcely see", editor.toString())
+    }
+
+    /** The user goes from one field of a web page to another with [text] in it: the keyboard is told that its field starts anew. */
+    private fun otherField(text: String) {
+        editor.text.setLength(0)
+        editor.text.append(text)
+        editor.cursor = text.length
+        editor.composeFrom = -1
+        editor.composeTo = -1
+        restart()
+    }
+
+    @Test
+    fun anotherFieldGetsNoneOfIt() {
+        val soFar = listOf(emptyList(), listOf("" to "one two"), listOf("One two." to ""), listOf("One two." to "three", "" to "three four"))
+        for (first in listOf("", "Hi. ")) for (other in listOf("", "subject", "Hi Ann. ")) for (parts in soFar) {
+            val case = "from '$first' to '$other' after $parts"
+            editor.text.setLength(0)
+            start(existing = first)
+            speak()
+            for ((settled, open) in parts) assertTrue(case, hear(settled, open))
+            otherField(other)
+            assertFalse(case, logic.keepsVoice())
+            assertFalse(case, hear("", "one two three"))
+            assertEquals(case, other, editor.toString())
+            // Nor if more words come before the keyboard has checked the field.
+            otherField(first)
+            speak()
+            for ((settled, open) in parts) assertTrue(case, hear(settled, open))
+            otherField(other)
+            assertFalse(case, hear("One two three."))
+            assertEquals(case, other, editor.toString())
+            assertFalse(case, logic.isSpeaking)
+            logic.finish()
+        }
+    }
+
+    @Test
+    fun wordsLostWhenTheFieldStartsAnewComeAgain() {
+        editor.closesOnCommit = true
+        start(existing = "Well")
+        speak()
+        hear("", "I will")
+        // The settled words arrive, the others do not.
+        hear("I will scarcely", "see much")
+        assertEquals("Well I will scarcely", editor.toString())
+        restart()
+        assertTrue(logic.keepsVoice())
+        assertTrue(hear("", "see much of"))
+        assertEquals("Well I will scarcely see much of", editor.toString())
+        hear("see much of people.")
+        assertEquals("Well I will scarcely see much of people.", editor.toString())
+    }
+
+    @Test
+    fun wordsAfterTheCursorAreNotWrittenTwice() {
+        start(existing = "Well")
+        speak()
+        hear("I will", "see much")
+        // The field starts anew with its cursor before the words that could still change.
+        editor.cursor = 11
+        restart()
+        assertFalse(logic.keepsVoice())
+        assertFalse(hear("", "see much of"))
+        assertEquals("Well I will see much", editor.toString())
+    }
+
+    @Test
+    fun aFieldIsKnownAgainByItsText() {
+        for (first in listOf("", "Hi. ", "Well")) {
+            editor.text.setLength(0)
+            start(existing = first)
+            speak()
+            if (first.isNotEmpty()) {
+                restart()
+                assertTrue(first, logic.keepsVoice())
+            }
+            hear("One two.", "three")
+            restart()
+            assertTrue(first, logic.keepsVoice())
+            hear("three four.")
+            restart()
+            assertTrue(first, logic.keepsVoice())
+            assertEquals("$first One two. three four.".replace("  ", " ").trim(), editor.toString())
+            stopSpeaking()
+        }
+    }
+
+    @Test
+    fun tappingElsewhereAfterTheFieldStartedAnewEndsIt() {
+        start(existing = "hello there")
+        speak()
+        restart()
+        assertTrue(logic.isSpeaking)
+        editor.tap(5)
+        assertFalse(logic.isSpeaking)
+        assertFalse(hear("", "how are"))
+        assertEquals("hello there", editor.toString())
+    }
+
+    @Test
+    fun aFieldThatSaysLateWhereItsCursorIsKeepsTheVoice() {
+        start(existing = "Well")
+        speak()
+        hear("", "I will")
+        editor.finishComposingText()
+        editor.deliver()
+        editor.opened()
+        // The values it starts with are from before the last change.
+        logic.start(InputPolicy.PLAIN, 6, 6)
+        logic.start(prose, 6, 6)
+        logic.onSelectionUpdate(editor.cursor, editor.cursor, -1, -1)
+        assertTrue(logic.keepsVoice())
+        assertTrue(hear("", "I will scarcely"))
+        assertEquals("Well I will scarcely", editor.toString())
+    }
+
+    /** The phone is turned: the same field starts anew, with the word in it still marked as being typed. */
+    private fun turn(policy: InputPolicy = prose) {
+        editor.opened()
+        logic.start(InputPolicy.PLAIN, editor.cursor, editor.cursor)
+        logic.start(policy, editor.cursor, editor.cursor)
+        editor.deliver()
+    }
+
+    @Test
+    fun turningThePhoneLeavesTheTextAsItIs() {
+        for (policy in listOf(prose, InputPolicy.PLAIN)) for (next in listOf(" ", "x", "!")) {
+            editor.text.setLength(0)
+            start()
+            type("hello")
+            turn(policy)
+            type(next)
+            assertTrue(editor.toString(), editor.toString().startsWith("hello$next"))
+            logic.finish()
+            editor.deliver()
+        }
+        editor.text.setLength(0)
+        editor.cursor = 0
+        start()
+        speak()
+        hear("", "one two")
+        turn()
+        assertTrue(logic.keepsVoice())
+        assertTrue(hear("", "one two three"))
+        assertEquals("one two three", editor.toString())
+        turn()
+        stopSpeaking()
+        assertEquals(-1, editor.composeFrom)
+        type("s")
+        assertEquals("one two threes", editor.toString())
+    }
+
+    @Test
+    fun incognitoSwitchedWhileSpeakingChangesNothing() {
+        start()
+        speak()
+        hear("", "one two")
+        logic.updatePolicy(prose.copy(personal = false, learn = false))
+        assertEquals(Strip.EMPTY, strip)
+        assertTrue(hear("one two", "three"))
+        assertEquals("one two three", editor.toString())
+    }
+
+    @Test
+    fun spokenTextInFieldsThatSayLittle() {
+        // Only the cursor is reported.
+        editor.cursorOnly = true
+        start()
+        speak()
+        for (open in listOf("one", "one two", "one two three")) assertTrue(hear("", open))
+        assertTrue(hear("one two three."))
+        assertEquals("one two three.", editor.toString())
+        stopSpeaking()
+
+        // Nothing is known of the cursor at the start, and the field is not asked.
+        editor.text.setLength(0)
+        editor.cursor = 0
+        editor.cursorOnly = false
+        logic.start(InputPolicy.PLAIN, -1, -1)
+        speak()
+        for (open in listOf("one", "one two")) assertTrue(hear("", open))
+        assertTrue(hear("one two", "three"))
+        assertTrue(hear("three."))
+        assertEquals("one two three.", editor.toString())
+    }
+
+    @Test
+    fun spokenTextInTheKeyboardsOwnSetupScreen() {
+        editor.immediate = true
+        start()
+        speak()
+        assertTrue(hear("", "one"))
+        assertTrue(hear("one two", "three"))
+        assertTrue(hear("three four."))
+        assertEquals("one two three four.", editor.toString())
+    }
+
+    @Test
+    fun lateReportsNeverChangeWhatIsSpoken() {
+        val random = java.util.Random(System.getenv("KEYBOARD_SEED")?.toLong() ?: 7L)
+        repeat(System.getenv("KEYBOARD_ROUNDS")?.toInt() ?: 300) { round ->
+            val editor = FakeEditor().apply { cursorOnly = round % 5 == 0 }
+            val logic = InputLogic(editor, FakeSuggester(), { null }) { }.also { editor.logic = it }
+            val before = if (random.nextBoolean()) "Hi. " else ""
+            editor.text.append(before)
+            editor.cursor = before.length
+            editor.opened()
+            logic.start(prose, before.length, before.length)
+            logic.onVoiceStart()
+            val waiting = ArrayList<IntArray>()
+            val said = StringBuilder()
+            var open = ""
+            for (i in 0 until 4 + random.nextInt(25)) {
+                // One more word, and now and then all of them settled.
+                open = "$open w$i".trim()
+                val settled = if (random.nextInt(4) == 0) open.also { open = "" } else ""
+                if (settled.isNotEmpty()) said.append(if (said.isEmpty()) "" else " ").append(settled)
+                assertTrue("round $round", logic.onVoice(settled, open))
+                waiting += editor.takeReports()
+                while (waiting.isNotEmpty() && random.nextInt(3) > 0) editor.deliver(listOf(waiting.removeAt(0)))
+            }
+            editor.deliver(waiting)
+            logic.onVoiceEnd()
+            assertEquals("round $round", before + "$said $open".trim(), editor.toString())
+        }
     }
 
     @Test

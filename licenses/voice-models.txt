@@ -1,0 +1,15 @@
+The voice models are not part of the app. You download them from the keyboard's release page on GitHub. They are in the format of whisper.cpp.
+
+25 European languages
+
+Parakeet Ultra by Moondream, made from Parakeet TDT 0.6B v3 by NVIDIA. We changed its format and rounded its weights to 4 bits.
+https://huggingface.co/moondream/parakeet-ultra
+https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+Licensed under CC BY 4.0, https://creativecommons.org/licenses/by/4.0/
+
+English, English (small) and 99 languages
+
+Whisper by OpenAI, fine-tuned by FUTO for short recordings.
+https://github.com/openai/whisper
+https://github.com/futo-org/whisper-acft
+Licensed under the Apache License 2.0
