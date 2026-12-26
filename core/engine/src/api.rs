@@ -647,8 +647,8 @@ impl Suggester {
         }
     }
 
-    /// Words that may come next.
-    /// The words a finger's path over the keys may spell, best first.
+    /// The words a finger's path over the keys may spell,
+    /// best first (glide typing).
     /// `points` are in the unit of the key centers given to `set_keys`.
     pub fn glide(&self, points: Vec<Point>, options: GlideOptions) -> Vec<Candidate> {
         let mut state = self.state();
@@ -680,6 +680,7 @@ impl Suggester {
         .collect()
     }
 
+    /// The words that may come next.
     pub fn predict(&self, options: PredictOptions) -> Vec<Candidate> {
         let mut state = self.state();
         if options.personal {

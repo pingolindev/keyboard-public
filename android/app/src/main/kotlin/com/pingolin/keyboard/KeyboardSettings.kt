@@ -113,7 +113,7 @@ class KeyboardSettings(context: Context) {
     fun setTerminalKeys(app: String, on: Boolean) {
         val apps = terminalApps().toMutableSet()
         if (on) apps += app else apps -= app
-        // Until 0.1.2 one switch showed the rows in every app.
+        // Also removes the old switch for all apps, used up to 0.1.2.
         prefs.edit().putStringSet(TERMINAL_APPS, apps).remove(OLD_TERMINAL_KEYS).apply()
     }
 

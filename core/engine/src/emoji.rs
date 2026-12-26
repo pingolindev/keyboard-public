@@ -57,8 +57,8 @@ const MANY: usize = 50;
 /// How much being less known counts against one more word of its own.
 const POPULARITY_STEP: usize = 5;
 
-/// Often used emoji first, to order equally good matches. Ours, not a ranking
-/// by anyone.
+/// Common emoji in an order set by hand, to decide between equally
+/// good matches.
 const POPULAR: &str = "😂 ❤️ 🤣 👍 😭 🙏 😘 🥰 😍 😊 🎉 😁 💕 🥺 😅 🔥 ☺️ 🤦 🤷 🙄 😆 🤗 😉 🎂 🤔 👏 🙂 😳 🥳 😎 👌 💜 😔 💪 ✨ 💖 👀 😋 😏 😢 💗 😩 💯 🌹 💞 🎈 💙 😃 😡 💐 😜 🙈 🤞 😄 🤤 🙌 🤪 😀 💋 💀 💔 😌 💓 🤩 🙃 😬 😱 😴 🤭 😐 😒 😇 🌸 😈 🎶 ✌️ 🎊 🥵 😞 💚 ☀️ 🖤 💰 😚 👑 🎁 💥 🙋 ☹️ 😑 💩 ✅ ☕ 🍕 🐶 🐱 🚗 🏠 🌳 ⚽ 🍺 🍻 🍷 🎵 🎄 🌧️ ❄️ 🌈 ⭐ 🌙 📞 📧 📅 ⏰ ✈️ 🚀 🏖️ 🐕 🐈 🎓 💡 🔒 💻 📱";
 
 struct Entry {

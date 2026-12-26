@@ -1,0 +1,1 @@
+Copied text and words the keyboard has learned no longer show while the phone is locked.

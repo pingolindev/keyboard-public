@@ -64,8 +64,11 @@ class ClipboardPanel(
         visibility = GONE
     }
 
-    /** Shows [history] in [theme], [height] pixels tall (the keys' height). */
-    fun show(history: ClipboardHistory, theme: KeyboardTheme, height: Int) {
+    /**
+     * Shows [history] in [theme], [height] pixels tall (the keys' height).
+     * [history] is null while the phone is locked: a line of text says so instead.
+     */
+    fun show(history: ClipboardHistory?, theme: KeyboardTheme, height: Int) {
         this.history = history
         this.theme = theme
         setBackgroundColor(theme.background)
@@ -87,7 +90,7 @@ class ClipboardPanel(
         if (clips.isEmpty()) {
             list.addView(
                 TextView(context).apply {
-                    text = context.getString(R.string.clipboard_empty)
+                    text = context.getString(if (history == null) R.string.voice_locked else R.string.clipboard_empty)
                     setTextColor(theme.label)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                     setPadding(dp(16f), dp(24f), dp(16f), dp(24f))

@@ -11,7 +11,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
 wrapper="android/gradle/wrapper/gradle-wrapper.jar"
-wrapper_sha256="497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7" # Gradle 9.6.1
+wrapper_sha256="621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8" # Gradle 9.9.4
 fail=0
 
 # In a git checkout: tracked files plus new files that are not ignored. Without

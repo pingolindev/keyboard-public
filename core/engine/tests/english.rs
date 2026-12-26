@@ -267,7 +267,7 @@ fn a_missed_space_is_put_back() {
         ("thankyou", "thank you"),
         ("alittle", "a little"),
         ("isa", "is a"),
-        // Beyond the 16 commonest words after "I": once "love", "saw".
+        // Words past the 16 commonest after "I", such as "love" and "saw".
         ("ilove", "I love"),
         ("isaw", "I saw"),
         ("ifeel", "I feel"),

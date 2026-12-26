@@ -70,9 +70,9 @@ class AutofillBar(context: Context, private val chipHeight: Int) : HorizontalScr
                 val gap = (4 * density).toInt()
                 for (index in AutofillOrder.order(suggestions.map { it.info.isPinned })) {
                     val chip = views[index] ?: continue
-                    // Keep that size. Set to wrap its content, a chip takes all
-                    // the room it is offered: the first one filled the row and
-                    // pushed the keys off the screen.
+                    // Keep that size. Set to wrap its content, a chip takes
+                    // all the room it is offered, fills the row and pushes the
+                    // keys off the screen.
                     val drawn = chip.layoutParams
                     val params = LinearLayout.LayoutParams(
                         drawn?.width ?: ViewGroup.LayoutParams.WRAP_CONTENT,

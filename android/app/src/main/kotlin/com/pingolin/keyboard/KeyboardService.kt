@@ -4,6 +4,7 @@
 package com.pingolin.keyboard
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -359,6 +360,12 @@ class KeyboardService : InputMethodService() {
 
     private fun isUnlocked(): Boolean = getSystemService(UserManager::class.java)?.isUserUnlocked ?: false
 
+    /**
+     * Whether the phone is locked with a PIN, pattern or password. The keyboard
+     * also opens to type that in, and must not show copied text or learned words then.
+     */
+    private fun isLocked(): Boolean = getSystemService(KeyguardManager::class.java)?.isDeviceLocked ?: true
+
     /** The languages a field gets (opened files need the phone unlocked). */
     private fun chooseLanguages(unlocked: Boolean, asciiOnly: Boolean) {
         val available = languages.available(unlocked).associateBy { it.tag }
@@ -385,13 +392,15 @@ class KeyboardService : InputMethodService() {
     }
 
     /**
-     * No suggestions in passwords. In incognito (the field's or the user's)
-     * and before the first unlock, nothing is learned or used. In web addresses
-     * and where the app asks for no suggestions, nothing is learned.
+     * No suggestions in passwords. In incognito (the field's or the user's),
+     * before the first unlock and while the phone is locked, nothing is learned
+     * or used. In web addresses and where the app asks for no suggestions,
+     * nothing is learned.
      */
     private fun policyFor(info: EditorInfo, unlocked: Boolean): InputPolicy {
         val compose = settings.suggestions && FieldPolicy.mayCompose(info.inputType)
-        val personal = unlocked && !settings.incognito && FieldPolicy.mayLearn(info.inputType, info.imeOptions, settings.autoIncognito)
+        val personal = unlocked && !isLocked() && !settings.incognito &&
+            FieldPolicy.mayLearn(info.inputType, info.imeOptions, settings.autoIncognito)
         return InputPolicy(
             compose = compose,
             autocorrect = compose && settings.autocorrect && FieldPolicy.mayAutocorrect(info.inputType),
@@ -458,7 +467,7 @@ class KeyboardService : InputMethodService() {
         val panel = clipPanel ?: return
         logic.finishWord()
         if (isUnlocked()) clipboard.load(settings.keepClipboard)
-        panel.show(clipboard.history, theme(), keys.height)
+        panel.show(clipboard.history.takeUnless { isLocked() }, theme(), keys.height)
         keys.visibility = View.GONE
     }
 
@@ -866,8 +875,8 @@ class KeyboardService : InputMethodService() {
     /**
      * Shows a layout; "letters" means the current language's letters. The
      * terminal rows go on top only in apps where the user turned them on: a
-     * field that takes raw keys is not enough (a search box on amazon.com said
-     * it did).
+     * field that takes raw keys is not enough (a web page's search box may say
+     * it does).
      */
     private fun showLayout(id: String) {
         val language = active.firstOrNull()

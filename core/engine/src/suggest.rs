@@ -29,13 +29,13 @@
 //! being typed where it has the same letters with other accents or
 //! apostrophes ("fur" in German text is "für").
 //!
-//! Three cases go beyond one word with slips in it. A word typed without its
-//! apostrophe ("hes", "theres") is that word before it is a commoner one
-//! with a letter too many. A word that is also another word with an
-//! apostrophe ("its", "it's") is changed where the pairs have the word before
-//! it with that one and not with the typed one, or with both and that one far
-//! likelier. And two words the pairs have one after the other, typed without
-//! the space between them or with a letter key hit in its place ("inthe",
+//! A word typed without its apostrophe ("hes", "theres") is read as
+//! that word rather than as a more common one with a letter too many. A
+//! word that is also another word with an apostrophe ("its", "it's") is changed
+//! where the pairs have the word before it with that one and not with
+//! the typed one, or with both and that one far likelier. Two words
+//! the pairs have one after the other, typed without the space
+//! between them or with a letter key hit in its place ("inthe",
 //! "inbthe"), get their space.
 
 use std::collections::HashMap;
@@ -137,8 +137,8 @@ impl Default for Params {
             completion_char: 0.4,
             accent: 0.5,
             apostrophe: 4.0,
-            // Three times as likely: put back 92% of held-out "we're", "it's",
-            // "let's", "I'd" typed without it, changed 3% of their twins.
+            // Three times as likely: puts back 92% of "we're", "it's", "let's",
+            // "I'd" typed without it, changes 3% of the words spelled like them (see replay.rs).
             apostrophe_margin: 1.1,
             missed_space: 1.5,
             space_slip_max: 2.0,
@@ -678,8 +678,8 @@ fn two_words(
     best
 }
 
-/// The most frequent of `dict`'s words with these key letters, if any.
-/// Whether `dict` has `word` (in any case) among its words with these key letters.
+/// Whether `dict` has `word` (in any case) among its words with
+/// these key letters.
 fn spelled_so(dict: &Dictionary, key: &[char], word: &str) -> bool {
     let lower = word.to_lowercase();
     dict.find(key).is_some_and(|node| {

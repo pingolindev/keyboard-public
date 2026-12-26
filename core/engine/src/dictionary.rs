@@ -82,8 +82,8 @@ const FLAG_SPELLED: u8 = 0x80;
 /// Additive smoothing of the new-word letter bigrams.
 const OOV_SMOOTHING: f64 = 0.5;
 /// Next words a previous word may have. How many it gets is up to the word
-/// pairs (`dictc import-pairs --followers`); files up to 0.2.10 had 16 at
-/// most, and the keyboards of then refuse more.
+/// pairs (`dictc import-pairs --followers`). Files up to 0.2.10 have 16 at
+/// most, and keyboards up to 0.2.10 refuse more.
 pub const MAX_PAIRS_PER_SOURCE: usize = 255;
 /// Pair costs are -ln p in steps of 1/8.
 const PAIR_COST_SCALE: f32 = 8.0;
